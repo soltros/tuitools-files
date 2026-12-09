@@ -48,6 +48,8 @@ pub(crate) struct Areas {
     pub split_button: Rect,
     pub search_button: Rect,
     pub restore_button: Rect,
+    pub shell_button: Rect,
+    pub shell: Rect,
     pub view_button: Rect,
     pub info_button: Rect,
     pub tabs: Rect,
@@ -556,12 +558,18 @@ pub(crate) fn draw(
         frame.area(),
     );
     let show_help = browser.input.is_some();
-    let [location, tabs, body, status, shortcuts] = Layout::vertical([
+    let show_shell = browser.tabs[browser.active].shell_visible && frame.area().height >= 9;
+    let [location, tabs, body, shell_area, status, shortcuts] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(u16::from(
             browser.tabs.len() > 1 && frame.area().height >= 7,
         )),
         Constraint::Min(0),
+        Constraint::Length(if show_shell {
+            (frame.area().height / 3).max(4)
+        } else {
+            0
+        }),
         Constraint::Length(1),
         Constraint::Length(u16::from(show_help && frame.area().height >= 7)),
     ])
@@ -588,6 +596,7 @@ pub(crate) fn draw(
     let mut areas = Areas {
         location,
         tabs,
+        shell: shell_area,
         ..Areas::default()
     };
     let active = browser.active;
@@ -633,6 +642,19 @@ pub(crate) fn draw(
                     .style(Style::default().fg(ACCENT))
                     .centered(),
                 areas.search_button,
+            );
+        }
+        if location.width >= 87 && !tab.trash {
+            areas.shell_button = Rect::new(location.right() - 12, location.y, 12, location.height);
+            location.width -= 12;
+            let label = if tab.shell_visible {
+                " \u{f120} Hide"
+            } else {
+                " \u{f120} Terminal"
+            };
+            frame.render_widget(
+                Paragraph::new(label).style(Style::default().fg(ACCENT)),
+                areas.shell_button,
             );
         }
         if location.width >= 64 {
@@ -799,6 +821,30 @@ pub(crate) fn draw(
         ));
     }
 
+    if show_shell && let Some(shell) = &mut browser.tabs[active].shell {
+        let label = if shell.ended() {
+            " Terminal exited · F4 Hide "
+        } else {
+            " Terminal · F4 Hide · F6 Focus "
+        };
+        let label = Line::styled(
+            label,
+            Style::default().fg(if browser.shell_focused { ACCENT } else { MUTED }),
+        );
+        let block = panel(label, Borders::TOP);
+        let inner = block.inner(shell_area);
+        frame.render_widget(block, shell_area);
+        if !inner.is_empty() {
+            if let Err(error) = shell.resize(inner.height, inner.width) {
+                browser.status = Some(format!("Could not resize terminal: {error}"));
+            }
+            shell.draw(
+                frame,
+                inner,
+                browser.shell_focused && browser.input.is_none(),
+            );
+        }
+    }
     let tab = &browser.tabs[active];
     if info_width > 0 {
         draw_info(frame, info, tab, &mut browser.preview);

@@ -43,10 +43,13 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Ctrl+H | Show or hide dotfiles |
 | F3 or click Split | Toggle an optional second file pane |
 | Tab or click a pane | Switch focus between split panes |
+| F4 or click Terminal | Show or hide the current tab’s embedded terminal |
+| F6 or click a pane | Switch focus between the file browser and a visible terminal |
+| Scroll in the terminal | Browse shell scrollback |
 | F5 | Refresh the listing in the background |
 | Esc while a folder is loading | Cancel the load |
 | Q or Esc | Quit |
 
 The browser opens with one file pane in Icons view, with blue Nerd Font folder glyphs and filenames underneath. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view uses smooth Sixel images in Foot when terminal pixel dimensions are available. Other terminals get larger tiles rasterized from the same installed Nerd Font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
 
-Local transfers use GNU coreutils and skip destination name conflicts. Trash browsing requires GVfs on the desktop D-Bus session. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
+The embedded shell starts in the current folder and stays running when hidden. Each tab has its own session and shell directory. Local transfers use GNU coreutils and skip destination name conflicts. Trash browsing requires GVfs on the desktop D-Bus session. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.

@@ -12,8 +12,9 @@ use std::{
 
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     execute,
 };
@@ -66,6 +67,8 @@ struct Tab {
     search: Option<Search>,
     listing: Option<listing::Job>,
     trash: bool,
+    shell: Option<shell::Shell>,
+    shell_visible: bool,
 }
 
 impl Tab {
@@ -86,6 +89,8 @@ impl Tab {
             search: None,
             listing: None,
             trash: false,
+            shell: None,
+            shell_visible: false,
         }
     }
 
@@ -165,6 +170,7 @@ struct Browser {
     active: usize,
     split: Option<Split>,
     show_info: bool,
+    shell_focused: bool,
     preview: view::Preview,
     clipboard: Option<Clipboard>,
     transfer: Option<Transfer>,
@@ -201,6 +207,7 @@ impl Browser {
             active: 0,
             split: None,
             show_info: false,
+            shell_focused: false,
             preview: view::Preview::default(),
             clipboard: None,
             transfer: None,
@@ -303,6 +310,7 @@ impl Browser {
             split.active_left = !split.active_left;
         }
         self.active = index;
+        self.shell_focused = false;
         self.status = None;
         self.last_click = None;
     }
@@ -807,6 +815,37 @@ impl Browser {
         before != self.transfer.as_ref().map(Transfer::processed)
     }
 
+    fn toggle_shell(&mut self) -> io::Result<()> {
+        let tab = &mut self.tabs[self.active];
+        if tab.shell_visible {
+            tab.shell_visible = false;
+            self.shell_focused = false;
+        } else if tab.trash || tab.listing.is_some() {
+            self.status = Some("Open a local folder before starting a shell".into());
+        } else {
+            if tab.shell.as_ref().is_none_or(shell::Shell::ended) {
+                tab.shell = Some(shell::Shell::start(&tab.directory, 10, 80)?);
+            }
+            tab.shell_visible = true;
+            self.shell_focused = true;
+            self.status = None;
+        }
+        Ok(())
+    }
+
+    fn paste_text(&mut self, text: &str) -> io::Result<()> {
+        if let Some(input) = &mut self.input {
+            input
+                .text
+                .extend(text.chars().filter(|ch| !ch.is_control()));
+        } else if self.shell_focused
+            && let Some(shell) = &self.tabs[self.active].shell
+        {
+            shell.paste(text)?;
+        }
+        Ok(())
+    }
+
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
         if let Some(input) = &mut self.input {
             match (key.code, key.modifiers) {
@@ -827,6 +866,27 @@ impl Browser {
                 }
                 _ => {}
             }
+            return Ok(false);
+        }
+
+        if key.code == KeyCode::F(4) && key.modifiers.is_empty() {
+            self.toggle_shell()?;
+            return Ok(false);
+        }
+        if key.code == KeyCode::F(6)
+            && key.modifiers.is_empty()
+            && self.tabs[self.active].shell_visible
+        {
+            self.shell_focused = !self.shell_focused;
+            return Ok(false);
+        }
+        if self.shell_focused
+            && let Some(shell) = self.tabs[self.active]
+                .shell
+                .as_ref()
+                .filter(|shell| !shell.ended())
+        {
+            shell.key(key)?;
             return Ok(false);
         }
 
@@ -977,6 +1037,20 @@ impl Browser {
         }
 
         let point = Position::new(mouse.column, mouse.row);
+        if areas.shell.contains(point) {
+            if let Some(shell) = &self.tabs[self.active].shell {
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => self.shell_focused = !shell.ended(),
+                    MouseEventKind::ScrollUp => shell.scroll(3),
+                    MouseEventKind::ScrollDown => shell.scroll(-3),
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.shell_focused = false;
+        }
         let pane = areas
             .panes
             .iter()
@@ -996,6 +1070,9 @@ impl Browser {
         }
         let files = pane.map_or(Rect::default(), |pane| pane.rows);
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if areas.shell_button.contains(point) => {
+                self.toggle_shell()?
+            }
             MouseEventKind::Down(MouseButton::Left) if areas.tabs.contains(point) => {
                 let index = areas.first_tab + usize::from((point.x - areas.tabs.x) / TAB_WIDTH);
                 if index < self.tabs.len() && index < areas.first_tab + visible_tabs(areas.tabs) {
@@ -1111,6 +1188,7 @@ impl Browser {
 mod icon_font;
 mod listing;
 mod search;
+mod shell;
 mod sixel;
 mod transfer;
 mod trash;
@@ -1130,6 +1208,20 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         dirty |= browser.poll_searches();
         dirty |= browser.poll_directories();
         dirty |= browser.preview.poll();
+        for tab in &mut browser.tabs {
+            if let Some(shell) = &mut tab.shell {
+                shell.reap_if_ended();
+            }
+        }
+        let active_tab = &browser.tabs[browser.active];
+        if active_tab.shell_visible
+            && let Some(shell) = &active_tab.shell
+        {
+            dirty |= shell.take_changed();
+            if shell.ended() {
+                browser.shell_focused = false;
+            }
+        }
         if let Some(request) = &font_request {
             match request.try_recv() {
                 Ok(loaded) => {
@@ -1146,6 +1238,9 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
                 font.begin_frame()?;
             }
             terminal.draw(|frame| areas = draw(frame, browser, font.as_mut()))?;
+            if areas.shell.is_empty() {
+                browser.shell_focused = false;
+            }
             if let Some(font) = &font {
                 font.finish_frame()?;
             }
@@ -1157,7 +1252,12 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
             }) || browser.transfer.is_some()
                 || !browser.children.is_empty()
                 || font_request.is_some()
-                || browser.preview.pending();
+                || browser.preview.pending()
+                || (browser.tabs[browser.active].shell_visible
+                    && browser.tabs[browser.active]
+                        .shell
+                        .as_ref()
+                        .is_some_and(|shell| !shell.ended()));
         let timeout = if busy { 40 } else { 250 };
         if !event::poll(Duration::from_millis(timeout))? {
             continue;
@@ -1172,6 +1272,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
             {
                 browser.mouse(mouse, areas).map(|()| false)
             }
+            Event::Paste(text) => browser.paste_text(&text).map(|()| false),
             Event::Resize(_, _) => Ok(false),
             _ => continue,
         };
@@ -1202,9 +1303,9 @@ fn main() -> io::Result<()> {
     }
     let mut browser = Browser::new(directory)?;
     let mut terminal = ratatui::try_init()?;
-    let result =
-        execute!(stdout(), EnableMouseCapture).and_then(|()| run(&mut terminal, &mut browser));
-    let mouse_cleanup = execute!(stdout(), DisableMouseCapture);
+    let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)
+        .and_then(|()| run(&mut terminal, &mut browser));
+    let mouse_cleanup = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     let terminal_cleanup = ratatui::try_restore();
     result.and(mouse_cleanup).and(terminal_cleanup)
 }
