@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap},
 };
 use time::OffsetDateTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -19,8 +19,16 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{Browser, Entry, Tab};
 
 pub(crate) const TAB_WIDTH: u16 = 20;
-const ACCENT: Color = Color::Cyan;
-const MUTED: Color = Color::Gray;
+const BACKGROUND: Color = Color::Rgb(52, 61, 84);
+const TOOLBAR: Color = Color::Rgb(58, 68, 92);
+const BORDER: Color = Color::Rgb(70, 81, 109);
+const ACCENT: Color = Color::Rgb(109, 169, 235);
+const MUTED: Color = Color::Rgb(162, 177, 201);
+const TEXT: Color = Color::Rgb(223, 232, 247);
+const SELECTED: Color = Color::Rgb(76, 92, 125);
+const FOLDER_TOP: Color = Color::Rgb(78, 116, 163);
+const FOLDER_BODY: Color = Color::Rgb(91, 152, 224);
+const PAPER: Color = Color::Rgb(182, 209, 245);
 
 pub(crate) fn visible_tabs(area: Rect) -> usize {
     usize::from(area.width / TAB_WIDTH).max(1)
@@ -36,7 +44,7 @@ pub(crate) struct Pane {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Areas {
     pub location: Rect,
-    pub toolbar: bool,
+    pub navigation: [Rect; 4],
     pub split_button: Rect,
     pub view_button: Rect,
     pub info_button: Rect,
@@ -46,11 +54,11 @@ pub(crate) struct Areas {
     pub panes: [Option<Pane>; 2],
 }
 
-fn panel(title: impl Into<Line<'static>>, active: bool) -> Block<'static> {
-    Block::bordered()
+fn panel(title: impl Into<Line<'static>>, border: Borders) -> Block<'static> {
+    Block::new()
         .title(title)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if active { ACCENT } else { MUTED }))
+        .borders(border)
+        .border_style(Style::default().fg(BORDER))
 }
 
 fn display_name(entry: &Entry) -> String {
@@ -160,7 +168,7 @@ fn icon(entry: &Entry) -> (&'static str, Color) {
     }
 }
 
-pub(crate) const TILE_HEIGHT: usize = 3;
+pub(crate) const TILE_HEIGHT: usize = 6;
 fn tile_columns(area: Rect) -> usize {
     (usize::from(area.width) / 18).max(1)
 }
@@ -197,24 +205,47 @@ fn draw_tiles(frame: &mut Frame, rows: Rect, tab: &mut Tab, active: bool) {
             x,
             y,
             (cell_width as u16).min(rows.right() - x),
-            rows.bottom().saturating_sub(y).min(2),
+            rows.bottom().saturating_sub(y).min(TILE_HEIGHT as u16 - 1),
         );
         let (glyph, color) = icon(entry);
         let focused = tab.cursor.selected() == Some(index) && active;
         let selected = tab.selected.contains(&index);
-        let style = if focused {
-            Style::default()
-                .fg(Color::Black)
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD)
-        } else if selected {
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::UNDERLINED)
+        let style = Style::default().fg(TEXT).bg(if selected || focused {
+            SELECTED
         } else {
-            Style::default()
-        };
-        let glyph_style = if focused { style } else { style.fg(color) };
+            BACKGROUND
+        });
+        let mut lines = Vec::new();
+        if area.width >= 9 && area.height >= 4 {
+            if entry.directory {
+                lines.push(Line::styled("▗▄▄▖   ", Style::default().fg(FOLDER_TOP)));
+                lines.push(Line::styled(
+                    "▐▀▀▀▀▀▌",
+                    Style::default().fg(PAPER).bg(FOLDER_TOP),
+                ));
+                lines.push(Line::from(vec![
+                    Span::styled("▐██", Style::default().fg(FOLDER_BODY)),
+                    Span::styled(
+                        glyph,
+                        Style::default().fg(Color::Rgb(38, 74, 114)).bg(FOLDER_BODY),
+                    ),
+                    Span::styled("██▌", Style::default().fg(FOLDER_BODY)),
+                ]));
+                lines.push(Line::styled(" ▀▀▀▀▀ ", Style::default().fg(FOLDER_BODY)));
+            } else {
+                let ink = if color == Color::Reset { MUTED } else { color };
+                lines.push(Line::styled("▗▄▄▖ ", Style::default().fg(ink)));
+                lines.push(Line::from(vec![
+                    Span::styled("▐█", Style::default().fg(ink)),
+                    Span::styled(glyph, Style::default().fg(BACKGROUND).bg(ink)),
+                    Span::styled("█▌", Style::default().fg(ink)),
+                ]));
+                lines.push(Line::styled("▐███▌", Style::default().fg(ink)));
+                lines.push(Line::styled(" ▀▀▀ ", Style::default().fg(ink)));
+            }
+        } else {
+            lines.push(Line::styled(glyph, Style::default().fg(color)));
+        }
         let name = display_name(entry);
         let width = usize::from(area.width.saturating_sub(1));
         let label = if name.width() > width && width > 0 {
@@ -222,21 +253,28 @@ fn draw_tiles(frame: &mut Frame, rows: Rect, tab: &mut Tab, active: bool) {
         } else {
             name
         };
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::styled(glyph, glyph_style),
-                Line::styled(label, style),
-            ])
-            .centered()
-            .style(style),
-            area,
-        );
+        lines.push(Line::from(label));
+        frame.render_widget(Paragraph::new(lines).centered().style(style), area);
     }
 }
 
-fn draw_pane(frame: &mut Frame, outer: Rect, tab: &mut Tab, index: usize, active: bool) -> Pane {
-    let title = format!(" {} ", display_path(tab));
-    let block = panel(title, active);
+fn draw_pane(
+    frame: &mut Frame,
+    outer: Rect,
+    tab: &mut Tab,
+    index: usize,
+    active: bool,
+    split: bool,
+) -> Pane {
+    let block = if split {
+        let title = Line::styled(
+            format!(" {} ", display_path(tab)),
+            Style::default().fg(if active { ACCENT } else { MUTED }),
+        );
+        panel(title, Borders::TOP).padding(Padding::new(1, 1, 0, 0))
+    } else {
+        Block::new().padding(Padding::new(1, 1, 1, 0))
+    };
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
     if tab.icons {
@@ -421,13 +459,28 @@ fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
     }
     frame.render_widget(
         Paragraph::new(lines)
-            .block(panel(" Info ", false))
+            .block(panel(" Info ", Borders::LEFT))
             .wrap(Wrap { trim: false }),
         area,
     );
 }
 
+pub(crate) fn place_index(row: usize, count: usize) -> Option<usize> {
+    if row > 0 && row < count {
+        Some(row - 1)
+    } else if row == count + 1 {
+        Some(count - 1)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
+    frame.render_widget(
+        Block::new().style(Style::default().fg(TEXT).bg(BACKGROUND)),
+        frame.area(),
+    );
+    let show_help = browser.input.is_some();
     let [location, tabs, body, status, shortcuts] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(u16::from(
@@ -435,13 +488,13 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
         )),
         Constraint::Min(0),
         Constraint::Length(1),
-        Constraint::Length(u16::from(frame.area().height >= 7)),
+        Constraint::Length(u16::from(show_help && frame.area().height >= 7)),
     ])
     .areas(frame.area());
 
     let split = browser.split.as_ref().filter(|_| body.width >= 68);
     let sidebar_width = if body.width >= 56 && (split.is_none() || body.width >= 90) {
-        18
+        20
     } else {
         0
     };
@@ -463,8 +516,13 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
         ..Areas::default()
     };
     let active = browser.active;
-    if let Some(input) = &browser.location {
-        let input = input.replace(char::is_control, "�");
+    frame.render_widget(Block::new().style(Style::default().bg(TOOLBAR)), location);
+    if let Some(input) = &browser.input {
+        let input = format!(
+            "{}: {}",
+            input.label(),
+            input.text.replace(char::is_control, "�")
+        );
         let width = u16::try_from(input.width()).unwrap_or(u16::MAX);
         let offset = width.saturating_sub(location.width.saturating_sub(1));
         frame.render_widget(Paragraph::new(input).scroll((0, offset)), location);
@@ -472,11 +530,9 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             frame.set_cursor_position((location.x + (width - offset), location.y));
         }
     } else {
-        areas.toolbar = location.width >= 90;
         let path = display_path(&browser.tabs[active]);
-        let mut toolbar = Vec::new();
         let mut location = location;
-        if areas.toolbar {
+        if location.width >= 64 {
             areas.split_button = Rect::new(location.right() - 13, location.y, 13, location.height);
             areas.info_button = Rect::new(location.right() - 24, location.y, 11, location.height);
             areas.view_button = Rect::new(location.right() - 36, location.y, 12, location.height);
@@ -509,23 +565,36 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
                 areas.split_button,
             );
             let tab = &browser.tabs[active];
-            for (label, enabled) in [
-                ("[ Back ] ", !tab.back.is_empty()),
-                ("[ Forward ]", !tab.forward.is_empty()),
-                ("[ Up ]", tab.directory.parent().is_some()),
-                ("[ Home ]", true),
-            ] {
-                toolbar.push(Span::styled(
-                    label,
-                    Style::default().fg(if enabled { Color::Reset } else { MUTED }),
-                ));
+            for (index, (label, enabled)) in [
+                ("←", !tab.back.is_empty()),
+                ("→", !tab.forward.is_empty()),
+                ("↑", tab.directory.parent().is_some()),
+                ("", true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let button = Rect::new(
+                    location.x + index as u16 * 4,
+                    location.y,
+                    4,
+                    location.height,
+                );
+                areas.navigation[index] = button;
+                let style = Style::default().fg(if enabled { TEXT } else { MUTED });
+                frame.render_widget(Paragraph::new(label).style(style).centered(), button);
             }
+            location.x += 16;
+            location.width -= 16;
         }
-        toolbar.push(Span::styled(
-            format!(" {path}"),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-        frame.render_widget(Paragraph::new(Line::from(toolbar)), location);
+        let path = Line::from(vec![
+            Span::styled("  ", Style::default().fg(MUTED)),
+            Span::styled(path, Style::default().fg(TEXT)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(path).style(Style::default().bg(SELECTED)),
+            location,
+        );
     }
 
     let visible = visible_tabs(tabs);
@@ -553,7 +622,7 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
     }
 
     if sidebar_width > 0 {
-        let block = panel(" Places ", false);
+        let block = panel("", Borders::RIGHT);
         areas.places = block.inner(sidebar);
         let directory = &browser.tabs[active].directory;
         let best = browser
@@ -561,11 +630,16 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             .iter()
             .filter(|(_, path)| directory.starts_with(path))
             .max_by_key(|(_, path)| path.components().count());
-        let items = browser.places.iter().map(|place| {
+        let heading = Style::default().fg(TEXT).add_modifier(Modifier::BOLD);
+        let mut items = vec![ListItem::new(" Places").style(heading)];
+        for place in &browser.places {
+            if place.0 == "File System" {
+                items.push(ListItem::new(" Devices").style(heading));
+            }
             let current = best == Some(place);
             let marker = if current { '▸' } else { ' ' };
             let style = if current {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                Style::default().fg(TEXT).bg(SELECTED)
             } else {
                 Style::default()
             };
@@ -579,8 +653,8 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
                 "File System" => "",
                 _ => "",
             };
-            ListItem::new(format!("{marker} {glyph} {}", place.0)).style(style)
-        });
+            items.push(ListItem::new(format!("{marker} {glyph} {}", place.0)).style(style));
+        }
         frame.render_widget(List::new(items).block(block), sidebar);
     }
 
@@ -600,6 +674,7 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
                 &mut browser.tabs[index],
                 index,
                 index == active,
+                true,
             ));
         }
     } else {
@@ -609,6 +684,7 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             &mut browser.tabs[active],
             active,
             true,
+            false,
         ));
     }
 
@@ -616,9 +692,10 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
     if info_width > 0 {
         draw_info(frame, info, tab, &mut browser.preview);
     }
+    let folders = tab.entries.iter().filter(|entry| entry.directory).count();
     let summary = format!(
-        " {} items · {} selected",
-        tab.entries.len(),
+        " {folders} folders  │  {} files  │  {} selected",
+        tab.entries.len() - folders,
         tab.selected.len()
     );
     let progress = browser
@@ -630,13 +707,13 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
         .or(browser.status.as_deref())
         .unwrap_or(&summary);
     frame.render_widget(
-        Paragraph::new(message).style(Style::default().fg(MUTED)),
+        Paragraph::new(message).style(Style::default().fg(TEXT).bg(TOOLBAR)),
         status,
     );
 
-    let commands = if browser.location.is_some() {
+    let commands = if browser.input.is_some() {
         [
-            ("Enter", " Go "),
+            ("Enter", " Apply "),
             ("Esc", " Cancel "),
             ("Ctrl+U", " Clear "),
             ("", ""),
@@ -711,13 +788,14 @@ mod tests {
         terminal
             .draw(|frame| areas = draw(frame, &mut browser))
             .unwrap();
-        let details = areas.panes[0].unwrap().rows;
+        let tiles = areas.panes[0].unwrap().rows;
+        assert!(browser.tabs[0].icons);
 
-        browser.tabs[0].icons = true;
+        browser.tabs[0].icons = false;
         terminal
             .draw(|frame| areas = draw(frame, &mut browser))
             .unwrap();
-        let tiles = areas.panes[0].unwrap().rows;
+        let details = areas.panes[0].unwrap().rows;
         assert_eq!(details.y - tiles.y, 2);
         assert!(browser.tabs[0].tile_columns > 1);
 

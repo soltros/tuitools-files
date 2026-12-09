@@ -51,7 +51,7 @@ impl Tab {
             cursor: ListState::default().with_selected(selected),
             selected: selected.into_iter().collect(),
             anchor: selected,
-            icons: false,
+            icons: true,
             tile_columns: 1,
             tile_offset: 0,
             back: Vec::new(),
@@ -105,6 +105,27 @@ struct Split {
     active_left: bool,
 }
 
+enum InputAction {
+    Location,
+    NewFolder,
+    Rename(OsString),
+}
+
+struct Input {
+    text: String,
+    action: InputAction,
+}
+
+impl Input {
+    fn label(&self) -> &'static str {
+        match self.action {
+            InputAction::Location => "Location",
+            InputAction::NewFolder => "New folder",
+            InputAction::Rename(_) => "Rename",
+        }
+    }
+}
+
 struct Browser {
     tabs: Vec<Tab>,
     active: usize,
@@ -114,7 +135,7 @@ struct Browser {
     clipboard: Option<Clipboard>,
     transfer: Option<Transfer>,
     places: Vec<(&'static str, PathBuf)>,
-    location: Option<String>,
+    input: Option<Input>,
     status: Option<String>,
     children: Vec<Child>,
     last_click: Option<(usize, Instant)>,
@@ -122,9 +143,9 @@ struct Browser {
 
 impl Browser {
     fn new(directory: PathBuf) -> io::Result<Self> {
-        let mut places = vec![("File System", PathBuf::from("/"))];
+        let mut places = Vec::new();
         if let Some(home) = env::home_dir() {
-            places.insert(0, ("Home", home.clone()));
+            places.push(("Home", home.clone()));
             for name in [
                 "Desktop",
                 "Documents",
@@ -139,6 +160,7 @@ impl Browser {
                 }
             }
         }
+        places.push(("File System", PathBuf::from("/")));
         let directory = directory.canonicalize()?;
         let entries = Self::read(&directory, false)?;
         Ok(Self {
@@ -150,7 +172,7 @@ impl Browser {
             clipboard: None,
             transfer: None,
             places,
-            location: None,
+            input: None,
             status: None,
             children: Vec::new(),
             last_click: None,
@@ -351,25 +373,103 @@ impl Browser {
     }
 
     fn edit_location(&mut self) {
-        self.location = Some(
+        self.start_input(
+            InputAction::Location,
             self.tabs[self.active]
                 .directory
                 .to_string_lossy()
                 .into_owned(),
         );
+    }
+
+    fn start_input(&mut self, action: InputAction, text: String) {
+        self.input = Some(Input { text, action });
         self.status = None;
+    }
+
+    fn start_rename(&mut self) {
+        let tab = &self.tabs[self.active];
+        if tab.selected.len() != 1 {
+            self.status = Some("Select one item to rename".into());
+        } else if let Some(entry) = tab
+            .selected
+            .first()
+            .and_then(|&index| tab.entries.get(index))
+        {
+            let text = entry.name.to_str().unwrap_or_default().to_owned();
+            self.start_input(InputAction::Rename(entry.name.clone()), text);
+        }
+    }
+
+    fn submit_input(&mut self) -> io::Result<()> {
+        let Some(input) = self.input.take() else {
+            return Ok(());
+        };
+        let result = self.apply_input(&input);
+        if result.is_err() {
+            self.input = Some(input);
+        }
+        result
+    }
+
+    fn apply_input(&mut self, input: &Input) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        if matches!(input.action, InputAction::Location) {
+            let path = tab.directory.join(&input.text);
+            return self.navigate(path.canonicalize()?);
+        }
+        let name = &input.text;
+        if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a single file or folder name",
+            ));
+        }
+        let path = tab.directory.join(name);
+        match &input.action {
+            InputAction::Location => unreachable!(),
+            InputAction::NewFolder => fs::create_dir(path)?,
+            InputAction::Rename(original) => {
+                let source = tab.directory.join(original);
+                transfer::rename(&source, &path)?;
+                if let Some(clipboard) = &mut self.clipboard {
+                    for queued in &mut clipboard.paths {
+                        if let Ok(relative) = queued.strip_prefix(&source) {
+                            *queued = if relative.as_os_str().is_empty() {
+                                path.clone()
+                            } else {
+                                path.join(relative)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        self.refresh_tabs();
+        let tab = &mut self.tabs[self.active];
+        if let Some(index) = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == name.as_str())
+        {
+            tab.select(index, KeyModifiers::NONE);
+        }
+        Ok(())
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let tab = &self.tabs[self.active];
+        tab.selected
+            .iter()
+            .map(|&index| tab.directory.join(&tab.entries[index].name))
+            .collect()
     }
 
     fn queue_selection(&mut self, mode: Mode) {
         if self.transfer.is_some() {
             return;
         }
-        let tab = &self.tabs[self.active];
-        let paths: Vec<_> = tab
-            .selected
-            .iter()
-            .map(|&index| tab.directory.join(&tab.entries[index].name))
-            .collect();
+        let paths = self.selected_paths();
         if paths.is_empty() {
             self.status = Some("Select at least one item first".into());
             return;
@@ -387,7 +487,7 @@ impl Browser {
             return Ok(());
         }
         if let Some(clipboard) = &self.clipboard {
-            self.transfer = Some(Transfer::start(
+            self.transfer = Some(Transfer::paste(
                 clipboard,
                 self.tabs[self.active].directory.clone(),
             )?);
@@ -398,37 +498,58 @@ impl Browser {
         Ok(())
     }
 
+    fn trash_selection(&mut self) -> io::Result<()> {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            self.status = Some("Select at least one item first".into());
+        } else if self.transfer.is_none() {
+            self.transfer = Some(Transfer::trash(paths)?);
+            self.status = None;
+        }
+        Ok(())
+    }
+
+    fn refresh_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            let _ = Self::refresh_tab(tab, tab.show_hidden);
+        }
+        self.last_click = None;
+    }
+
     fn poll_transfer(&mut self) {
-        if let (Some(transfer), Some(clipboard)) = (&mut self.transfer, &mut self.clipboard)
-            && let Some(status) = transfer.poll(clipboard)
+        if let Some(transfer) = &mut self.transfer
+            && let Some(status) = transfer.poll(&mut self.clipboard)
         {
             self.transfer = None;
-            if clipboard.paths.is_empty() {
+            if self
+                .clipboard
+                .as_ref()
+                .is_some_and(|clipboard| clipboard.paths.is_empty())
+            {
                 self.clipboard = None;
             }
-            for tab in &mut self.tabs {
-                let _ = Self::refresh_tab(tab, tab.show_hidden);
-            }
-            self.last_click = None;
+            self.refresh_tabs();
             self.status = Some(status);
         }
     }
 
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
-        if let Some(location) = &mut self.location {
+        if let Some(input) = &mut self.input {
             match (key.code, key.modifiers) {
-                (KeyCode::Esc, _) => self.location = None,
+                (KeyCode::Esc, _) => {
+                    self.input = None;
+                    self.status = None;
+                }
                 (KeyCode::Enter, _) => {
-                    let path = self.tabs[self.active].directory.join(Path::new(location));
-                    self.navigate(path.canonicalize()?)?;
-                    self.location = None;
+                    self.status = None;
+                    self.submit_input()?;
                 }
                 (KeyCode::Backspace, _) => {
-                    location.pop();
+                    input.text.pop();
                 }
-                (KeyCode::Char('u'), KeyModifiers::CONTROL) => location.clear(),
+                (KeyCode::Char('u'), KeyModifiers::CONTROL) => input.text.clear(),
                 (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                    location.push(character)
+                    input.text.push(character)
                 }
                 _ => {}
             }
@@ -450,6 +571,17 @@ impl Browser {
             (KeyCode::Char('v'), KeyModifiers::CONTROL) => self.paste()?,
             (KeyCode::Char('1'), KeyModifiers::ALT) => self.tabs[self.active].icons = true,
             (KeyCode::Char('2'), KeyModifiers::ALT) => self.tabs[self.active].icons = false,
+            (KeyCode::F(2), _) if self.transfer.is_none() => self.start_rename(),
+            (KeyCode::F(7), _) if self.transfer.is_none() => {
+                self.start_input(InputAction::NewFolder, String::new());
+            }
+            (KeyCode::Char('n' | 'N'), modifiers)
+                if modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                    && self.transfer.is_none() =>
+            {
+                self.start_input(InputAction::NewFolder, String::new());
+            }
+            (KeyCode::Delete, KeyModifiers::NONE) => self.trash_selection()?,
             (KeyCode::F(3), _) => self.toggle_split()?,
             (KeyCode::F(9), _) => self.show_info = !self.show_info,
             (KeyCode::Tab, KeyModifiers::NONE) if self.split.is_some() => {
@@ -528,7 +660,7 @@ impl Browser {
     }
 
     fn mouse(&mut self, mouse: MouseEvent, areas: Areas) -> io::Result<()> {
-        if self.location.is_some() {
+        if self.input.is_some() {
             return Ok(());
         }
 
@@ -569,11 +701,15 @@ impl Browser {
                 self.toggle_split()?;
             }
             MouseEventKind::Down(MouseButton::Left) if areas.location.contains(point) => {
-                match point.x - areas.location.x {
-                    0..=8 if areas.toolbar => self.history(true)?,
-                    9..=19 if areas.toolbar => self.history(false)?,
-                    20..=25 if areas.toolbar => self.parent()?,
-                    26..=33 if areas.toolbar => {
+                match areas
+                    .navigation
+                    .iter()
+                    .position(|area| area.contains(point))
+                {
+                    Some(0) => self.history(true)?,
+                    Some(1) => self.history(false)?,
+                    Some(2) => self.parent()?,
+                    Some(3) => {
                         if let Some(home) = env::home_dir() {
                             self.navigate(home)?;
                         }
@@ -581,9 +717,11 @@ impl Browser {
                     _ => self.edit_location(),
                 }
             }
+
             MouseEventKind::Down(MouseButton::Left) if areas.places.contains(point) => {
-                if let Some((_, place)) = self.places.get(usize::from(point.y - areas.places.y)) {
-                    self.navigate(place.clone())?;
+                let row = usize::from(point.y - areas.places.y);
+                if let Some(index) = view::place_index(row, self.places.len()) {
+                    self.navigate(self.places[index].1.clone())?;
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if files.contains(point) => {

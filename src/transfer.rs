@@ -14,6 +14,7 @@ use std::{
 pub(crate) enum Mode {
     Copy,
     Move,
+    Trash,
 }
 
 impl Mode {
@@ -21,6 +22,7 @@ impl Mode {
         match self {
             Self::Copy => "Copy",
             Self::Move => "Move",
+            Self::Trash => "Trash",
         }
     }
 }
@@ -46,10 +48,24 @@ pub(crate) struct Transfer {
 }
 
 impl Transfer {
-    pub(crate) fn start(clipboard: &Clipboard, destination: PathBuf) -> io::Result<Self> {
-        let Clipboard { mode, paths } = clipboard;
-        let mode = *mode;
-        let paths = paths.clone();
+    pub(crate) fn paste(clipboard: &Clipboard, destination: PathBuf) -> io::Result<Self> {
+        let mode = clipboard.mode;
+        Self::start(mode, clipboard.paths.clone(), move |source| {
+            transfer_item(mode, source, &destination)
+        })
+    }
+
+    pub(crate) fn trash(paths: Vec<PathBuf>) -> io::Result<Self> {
+        Self::start(Mode::Trash, paths, |source| {
+            check_output(Command::new("gio").args(["trash", "--"]).arg(source))
+        })
+    }
+
+    fn start(
+        mode: Mode,
+        paths: Vec<PathBuf>,
+        operation: impl Fn(&Path) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let total = paths.len();
         let (send, updates) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -61,7 +77,7 @@ impl Transfer {
                     if cancellation.load(Ordering::Relaxed) {
                         break;
                     }
-                    let result = transfer_item(mode, &source, &destination);
+                    let result = operation(&source);
                     if send.send(Update::Item(source, result)).is_err() {
                         return;
                     }
@@ -98,12 +114,14 @@ impl Transfer {
         )
     }
 
-    pub(crate) fn poll(&mut self, clipboard: &mut Clipboard) -> Option<String> {
+    pub(crate) fn poll(&mut self, clipboard: &mut Option<Clipboard>) -> Option<String> {
         loop {
             match self.updates.try_recv() {
                 Ok(Update::Item(source, Ok(()))) => {
                     self.succeeded += 1;
-                    if self.mode == Mode::Move {
+                    if self.mode != Mode::Copy
+                        && let Some(clipboard) = clipboard
+                    {
                         clipboard.paths.retain(|path| path != &source);
                     }
                 }
@@ -185,12 +203,25 @@ fn transfer_item(mode: Mode, source: &Path, destination: &Path) -> io::Result<()
     }
 }
 
+pub(crate) fn rename(source: &Path, target: &Path) -> io::Result<()> {
+    if source == target {
+        return Ok(());
+    }
+    run_command("mv", &["--no-copy", "--update=none-fail"], source, target)
+}
+
 fn run_command(program: &str, options: &[&str], source: &Path, target: &Path) -> io::Result<()> {
-    let output = Command::new(program)
-        .args(options)
-        .args(["--no-target-directory", "--"])
-        .arg(source)
-        .arg(target)
+    check_output(
+        Command::new(program)
+            .args(options)
+            .args(["--no-target-directory", "--"])
+            .arg(source)
+            .arg(target),
+    )
+}
+
+fn check_output(command: &mut Command) -> io::Result<()> {
+    let output = command
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
