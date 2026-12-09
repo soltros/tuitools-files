@@ -28,14 +28,41 @@ struct Entry {
     directory: bool,
 }
 
-struct Browser {
+struct Tab {
     directory: PathBuf,
     entries: Vec<Entry>,
-    places: Vec<(&'static str, PathBuf)>,
     selection: ListState,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     show_hidden: bool,
+}
+
+impl Tab {
+    fn new(directory: PathBuf, entries: Vec<Entry>, show_hidden: bool) -> Self {
+        let selected = (!entries.is_empty()).then_some(0);
+        Self {
+            directory,
+            entries,
+            selection: ListState::default().with_selected(selected),
+            back: Vec::new(),
+            forward: Vec::new(),
+            show_hidden,
+        }
+    }
+
+    fn title(&self) -> String {
+        self.directory
+            .file_name()
+            .unwrap_or(self.directory.as_os_str())
+            .to_string_lossy()
+            .replace(char::is_control, "�")
+    }
+}
+
+struct Browser {
+    tabs: Vec<Tab>,
+    active: usize,
+    places: Vec<(&'static str, PathBuf)>,
     location: Option<String>,
     status: Option<String>,
     children: Vec<Child>,
@@ -61,21 +88,34 @@ impl Browser {
                 }
             }
         }
-        let mut browser = Self {
-            directory: directory.canonicalize()?,
-            entries: Vec::new(),
+        let directory = directory.canonicalize()?;
+        let entries = Self::read(&directory, false)?;
+        Ok(Self {
+            tabs: vec![Tab::new(directory, entries, false)],
+            active: 0,
             places,
-            selection: ListState::default(),
-            back: Vec::new(),
-            forward: Vec::new(),
-            show_hidden: false,
             location: None,
             status: None,
             children: Vec::new(),
             last_click: None,
-        };
-        browser.reload(None)?;
-        Ok(browser)
+        })
+    }
+
+    fn new_tab(&mut self) -> io::Result<()> {
+        let directory = self.tabs[self.active].directory.clone();
+        let entries = Self::read(&directory, self.tabs[self.active].show_hidden)?;
+        self.tabs.insert(
+            self.active + 1,
+            Tab::new(directory, entries, self.tabs[self.active].show_hidden),
+        );
+        self.switch_tab(self.active + 1);
+        Ok(())
+    }
+
+    fn switch_tab(&mut self, index: usize) {
+        self.active = index;
+        self.status = None;
+        self.last_click = None;
     }
 
     fn read(directory: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
@@ -103,23 +143,26 @@ impl Browser {
         let selected = preferred
             .and_then(|name| entries.iter().position(|entry| &entry.name == name))
             .or_else(|| (!entries.is_empty()).then_some(0));
-        self.entries = entries;
-        self.selection = ListState::default().with_selected(selected);
+        self.tabs[self.active].entries = entries;
+        self.tabs[self.active].selection = ListState::default().with_selected(selected);
         self.last_click = None;
         self.status = None;
     }
 
     fn reload(&mut self, preferred: Option<&OsString>) -> io::Result<()> {
-        let entries = Self::read(&self.directory, self.show_hidden)?;
+        let entries = Self::read(
+            &self.tabs[self.active].directory,
+            self.tabs[self.active].show_hidden,
+        )?;
         self.set_entries(entries, preferred);
         Ok(())
     }
 
     fn load(&mut self, directory: PathBuf) -> io::Result<PathBuf> {
-        let entries = Self::read(&directory, self.show_hidden)?;
-        let previous = std::mem::replace(&mut self.directory, directory);
+        let entries = Self::read(&directory, self.tabs[self.active].show_hidden)?;
+        let previous = std::mem::replace(&mut self.tabs[self.active].directory, directory);
         let preferred = previous
-            .strip_prefix(&self.directory)
+            .strip_prefix(&self.tabs[self.active].directory)
             .ok()
             .and_then(|relative| relative.components().next())
             .map(|component| component.as_os_str().to_os_string());
@@ -128,43 +171,47 @@ impl Browser {
     }
 
     fn navigate(&mut self, directory: PathBuf) -> io::Result<()> {
-        if directory != self.directory {
+        if directory != self.tabs[self.active].directory {
             let previous = self.load(directory)?;
-            self.back.push(previous);
-            self.forward.clear();
+            self.tabs[self.active].back.push(previous);
+            self.tabs[self.active].forward.clear();
         }
         Ok(())
     }
 
     fn history(&mut self, backwards: bool) -> io::Result<()> {
-        let history = if backwards { &self.back } else { &self.forward };
+        let history = if backwards {
+            &self.tabs[self.active].back
+        } else {
+            &self.tabs[self.active].forward
+        };
         if let Some(directory) = history.last().cloned() {
             let previous = self.load(directory)?;
             if backwards {
-                self.back.pop();
-                self.forward.push(previous);
+                self.tabs[self.active].back.pop();
+                self.tabs[self.active].forward.push(previous);
             } else {
-                self.forward.pop();
-                self.back.push(previous);
+                self.tabs[self.active].forward.pop();
+                self.tabs[self.active].back.push(previous);
             }
         }
         Ok(())
     }
 
     fn parent(&mut self) -> io::Result<()> {
-        if let Some(parent) = self.directory.parent() {
+        if let Some(parent) = self.tabs[self.active].directory.parent() {
             self.navigate(parent.to_path_buf())?;
         }
         Ok(())
     }
 
     fn open(&mut self) -> io::Result<()> {
-        if let Some(entry) = self
+        if let Some(entry) = self.tabs[self.active]
             .selection
             .selected()
-            .and_then(|index| self.entries.get(index))
+            .and_then(|index| self.tabs[self.active].entries.get(index))
         {
-            let path = self.directory.join(&entry.name);
+            let path = self.tabs[self.active].directory.join(&entry.name);
             if entry.directory {
                 self.navigate(path)?;
             } else {
@@ -196,7 +243,12 @@ impl Browser {
     }
 
     fn edit_location(&mut self) {
-        self.location = Some(self.directory.to_string_lossy().into_owned());
+        self.location = Some(
+            self.tabs[self.active]
+                .directory
+                .to_string_lossy()
+                .into_owned(),
+        );
         self.status = None;
     }
 
@@ -205,7 +257,7 @@ impl Browser {
             match (key.code, key.modifiers) {
                 (KeyCode::Esc, _) => self.location = None,
                 (KeyCode::Enter, _) => {
-                    let path = self.directory.join(Path::new(location));
+                    let path = self.tabs[self.active].directory.join(Path::new(location));
                     self.navigate(path.canonicalize()?)?;
                     self.location = None;
                 }
@@ -225,21 +277,41 @@ impl Browser {
         match (key.code, key.modifiers) {
             (KeyCode::Char('q') | KeyCode::Esc, KeyModifiers::NONE)
             | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
+            (KeyCode::Char('t'), KeyModifiers::CONTROL) => self.new_tab()?,
+            (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                if self.tabs.len() == 1 {
+                    return Ok(true);
+                }
+                self.tabs.remove(self.active);
+                self.switch_tab(self.active.min(self.tabs.len() - 1));
+            }
+            (KeyCode::Tab | KeyCode::PageDown, KeyModifiers::CONTROL) => {
+                self.switch_tab((self.active + 1) % self.tabs.len());
+            }
+            (KeyCode::BackTab, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.switch_tab(self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1));
+            }
+            (KeyCode::PageUp, KeyModifiers::CONTROL) => {
+                self.switch_tab(self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1));
+            }
             (KeyCode::Char('l'), KeyModifiers::CONTROL) => self.edit_location(),
             (KeyCode::Char('h'), KeyModifiers::CONTROL) => {
-                let selected = self
+                let selected = self.tabs[self.active]
                     .selection
                     .selected()
-                    .map(|index| self.entries[index].name.clone());
-                let entries = Self::read(&self.directory, !self.show_hidden)?;
-                self.show_hidden = !self.show_hidden;
+                    .map(|index| self.tabs[self.active].entries[index].name.clone());
+                let entries = Self::read(
+                    &self.tabs[self.active].directory,
+                    !self.tabs[self.active].show_hidden,
+                )?;
+                self.tabs[self.active].show_hidden = !self.tabs[self.active].show_hidden;
                 self.set_entries(entries, selected.as_ref());
             }
             (KeyCode::F(5), _) => {
-                let selected = self
+                let selected = self.tabs[self.active]
                     .selection
                     .selected()
-                    .map(|index| self.entries[index].name.clone());
+                    .map(|index| self.tabs[self.active].entries[index].name.clone());
                 self.reload(selected.as_ref())?;
             }
             (KeyCode::Left, KeyModifiers::ALT) => self.history(true)?,
@@ -247,9 +319,12 @@ impl Browser {
             (KeyCode::Up, KeyModifiers::ALT) | (KeyCode::Backspace, _) => self.parent()?,
             (KeyCode::Up, _) => self.move_selection(-1),
             (KeyCode::Down, _) => self.move_selection(1),
-            (KeyCode::Home, _) if !self.entries.is_empty() => self.selection.select(Some(0)),
-            (KeyCode::End, _) if !self.entries.is_empty() => {
-                self.selection.select(Some(self.entries.len() - 1))
+            (KeyCode::Home, _) if !self.tabs[self.active].entries.is_empty() => {
+                self.tabs[self.active].selection.select(Some(0))
+            }
+            (KeyCode::End, _) if !self.tabs[self.active].entries.is_empty() => {
+                let tab = &mut self.tabs[self.active];
+                tab.selection.select(Some(tab.entries.len() - 1));
             }
             (KeyCode::Enter, _) => self.open()?,
             _ => {}
@@ -258,11 +333,11 @@ impl Browser {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        if let Some(index) = self.selection.selected() {
+        if let Some(index) = self.tabs[self.active].selection.selected() {
             let next = index
                 .saturating_add_signed(delta)
-                .min(self.entries.len() - 1);
-            self.selection.select(Some(next));
+                .min(self.tabs[self.active].entries.len() - 1);
+            self.tabs[self.active].selection.select(Some(next));
         }
     }
 
@@ -273,6 +348,12 @@ impl Browser {
 
         let point = Position::new(mouse.column, mouse.row);
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if areas.tabs.contains(point) => {
+                let index = areas.first_tab + usize::from((point.x - areas.tabs.x) / TAB_WIDTH);
+                if index < self.tabs.len() && index < areas.first_tab + visible_tabs(areas.tabs) {
+                    self.switch_tab(index);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) if areas.location.contains(point) => {
                 self.edit_location()
             }
@@ -282,9 +363,10 @@ impl Browser {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if areas.files.contains(point) => {
-                let index = self.selection.offset() + usize::from(point.y - areas.files.y);
-                if index < self.entries.len() {
-                    self.selection.select(Some(index));
+                let index = self.tabs[self.active].selection.offset()
+                    + usize::from(point.y - areas.files.y);
+                if index < self.tabs[self.active].entries.len() {
+                    self.tabs[self.active].selection.select(Some(index));
                     let double_click = self.last_click.take().is_some_and(|(previous, time)| {
                         previous == index && time.elapsed() <= Duration::from_millis(450)
                     });
@@ -294,6 +376,12 @@ impl Browser {
                         self.last_click = Some((index, Instant::now()));
                     }
                 }
+            }
+            MouseEventKind::ScrollDown if areas.tabs.contains(point) => {
+                self.switch_tab((self.active + 1).min(self.tabs.len() - 1));
+            }
+            MouseEventKind::ScrollUp if areas.tabs.contains(point) => {
+                self.switch_tab(self.active.saturating_sub(1));
             }
             MouseEventKind::ScrollDown if areas.files.contains(point) => {
                 self.last_click = None;
@@ -309,16 +397,27 @@ impl Browser {
     }
 }
 
+const TAB_WIDTH: u16 = 20;
+
+fn visible_tabs(area: Rect) -> usize {
+    usize::from(area.width / TAB_WIDTH).max(1)
+}
+
 #[derive(Clone, Copy, Default)]
 struct Areas {
     location: Rect,
+    tabs: Rect,
+    first_tab: usize,
     places: Rect,
     files: Rect,
 }
 
 fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
-    let [location, body, footer] = Layout::vertical([
+    let [location, tabs, body, footer] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(
+            browser.tabs.len() > 1 && frame.area().height >= 5,
+        )),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
@@ -338,7 +437,7 @@ fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             frame.set_cursor_position((location.x + width - offset, location.y));
         }
     } else {
-        let path = browser
+        let path = browser.tabs[browser.active]
             .directory
             .to_string_lossy()
             .replace(char::is_control, "�");
@@ -350,7 +449,32 @@ fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
 
     let places_block = Block::bordered().title("Places");
     let files_block = Block::bordered().title("Files");
+    let visible = visible_tabs(tabs);
+    let first_tab = browser.active.saturating_add(1).saturating_sub(visible);
+    if tabs.height > 0 {
+        for (slot, tab) in browser
+            .tabs
+            .iter()
+            .skip(first_tab)
+            .take(visible)
+            .enumerate()
+        {
+            let x = tabs.x + slot as u16 * TAB_WIDTH;
+            let area = Rect::new(x, tabs.y, TAB_WIDTH.min(tabs.right() - x), 1);
+            let style = if first_tab + slot == browser.active {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            frame.render_widget(
+                Paragraph::new(format!(" {} ", tab.title())).style(style),
+                area,
+            );
+        }
+    }
     let areas = Areas {
+        tabs,
+        first_tab,
         location,
         places: places_block.inner(sidebar),
         files: files_block.inner(file_area),
@@ -362,10 +486,11 @@ fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
         );
     }
 
-    if browser.entries.is_empty() {
+    let tab = &mut browser.tabs[browser.active];
+    if tab.entries.is_empty() {
         frame.render_widget(Paragraph::new("Empty folder").block(files_block), file_area);
     } else {
-        let items = browser.entries.iter().map(|entry| {
+        let items = tab.entries.iter().map(|entry| {
             let mut label = entry.name.to_string_lossy().replace(char::is_control, "�");
             if entry.directory {
                 label.push('/');
@@ -377,14 +502,14 @@ fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
                 .block(files_block)
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
             file_area,
-            &mut browser.selection,
+            &mut tab.selection,
         );
     }
 
     let help = if browser.location.is_some() {
         "Enter Go   Esc Cancel   Ctrl+U Clear"
     } else {
-        "Enter Open   Alt+↑ Parent   Ctrl+L Location   Ctrl+H Hidden   Q Quit"
+        "Enter Open   Alt+↑ Parent   Ctrl+L Location   Ctrl+T New tab   Q Quit"
     };
     frame.render_widget(
         Paragraph::new(browser.status.as_deref().unwrap_or(help)),

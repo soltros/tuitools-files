@@ -20,8 +20,12 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Alt+Left, Alt+Right | Go back or forward |
 | Ctrl+L or click the location bar | Edit the location |
 | Ctrl+U while editing the location | Clear the path |
+| Ctrl+T | Open a tab in the current folder |
+| Ctrl+W | Close the current tab |
+| Ctrl+Page Up, Ctrl+Page Down | Switch tabs |
+| Click a tab or scroll over the tab bar | Switch tabs with the mouse |
 | Ctrl+H | Show or hide dotfiles |
 | F5 | Refresh the listing |
 | Q or Esc | Quit |
 
-The current build is a single-pane local browser with a Places sidebar. Upcoming work includes tabs, multi-selection and file operations, GIO/GVfs networking, an embedded F4 shell, and default file-manager integration.
+The current build is a single-pane local browser with a Places sidebar and independent tab history. Upcoming work includes multi-selection and file operations, GIO/GVfs networking, an embedded F4 shell, and default file-manager integration.
