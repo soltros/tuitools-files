@@ -1,0 +1,10 @@
+[package]
+name = "tuitools-files"
+version = "0.1.0"
+edition = "2024"
+description = "A Ratatui file manager for Hyprland"
+
+[dependencies]
+crossterm = "0.29"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+unicode-width = "0.2"
