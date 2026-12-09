@@ -41,7 +41,7 @@ pub(crate) struct Pane {
     pub tab: usize,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct Areas {
     pub location: Rect,
     pub navigation: [Rect; 4],
@@ -55,6 +55,8 @@ pub(crate) struct Areas {
     pub tabs: Rect,
     pub first_tab: usize,
     pub places: Rect,
+    pub place_targets: Vec<Option<PlaceTarget>>,
+    pub sidebar_scroll_limit: usize,
     pub panes: [Option<Pane>; 2],
 }
 
@@ -544,14 +546,114 @@ fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
     );
 }
 
-pub(crate) fn place_index(row: usize, count: usize) -> Option<usize> {
-    if row > 0 && row < count {
-        Some(row - 1)
-    } else if row == count + 2 {
-        Some(count - 1)
-    } else {
-        None
+pub(crate) enum PlaceTarget {
+    Location(crate::listing::Location),
+    Trash,
+}
+
+fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: &mut Areas) {
+    use crate::listing::Location;
+
+    let block = panel("", Borders::RIGHT);
+    areas.places = block.inner(sidebar);
+    let tab = &browser.tabs[browser.active];
+    let current = tab.location();
+    let mut rows = Vec::new();
+    let heading = |text| {
+        (
+            ListItem::new(text).style(Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+            None,
+        )
+    };
+    let place = |label: &str, glyph, active, target| {
+        let label = label.replace(char::is_control, "�");
+        let marker = if active { '▸' } else { ' ' };
+        let style = if active {
+            Style::default().fg(TEXT).bg(SELECTED)
+        } else {
+            Style::default()
+        };
+        (
+            ListItem::new(format!("{marker} {glyph} {label}")).style(style),
+            Some(target),
+        )
+    };
+
+    rows.push(heading(" Places"));
+    let best = browser
+        .places
+        .iter()
+        .filter(|(_, path)| tab.directory.starts_with(path))
+        .max_by_key(|(_, path)| path.components().count());
+    let exact_bookmark = browser
+        .bookmarks
+        .iter()
+        .any(|bookmark| bookmark.location == current);
+    for (label, path) in browser
+        .places
+        .iter()
+        .filter(|(label, _)| *label != "File System")
+    {
+        let active = !tab.trash
+            && tab.remote_uri.is_none()
+            && !exact_bookmark
+            && best.is_some_and(|(_, best_path)| best_path == path);
+        let glyph = match *label {
+            "Home" => "\u{f015}",
+            "Desktop" => "\u{f108}",
+            "Downloads" => "\u{f019}",
+            "Music" => "\u{f001}",
+            "Pictures" => "\u{f03e}",
+            "Videos" => "\u{f008}",
+            _ => "\u{f07b}",
+        };
+        rows.push(place(
+            label,
+            glyph,
+            active,
+            PlaceTarget::Location(Location::Local(path.clone())),
+        ));
     }
+    rows.push(place("Trash", "\u{f1f8}", tab.trash, PlaceTarget::Trash));
+    if !browser.bookmarks.is_empty() {
+        rows.push(heading(" Bookmarks"));
+        for bookmark in &browser.bookmarks {
+            rows.push(place(
+                &bookmark.title,
+                "\u{f02e}",
+                !tab.trash && bookmark.location == current,
+                PlaceTarget::Location(bookmark.location.clone()),
+            ));
+        }
+    }
+    rows.push(heading(" Devices"));
+    rows.push(place(
+        "File System",
+        "\u{f0a0}",
+        !tab.trash
+            && tab.remote_uri.is_none()
+            && !exact_bookmark
+            && best.is_some_and(|(label, _)| *label == "File System"),
+        PlaceTarget::Location(Location::Local("/".into())),
+    ));
+    rows.push(heading(" Network"));
+    rows.push(place(
+        "Browse Network",
+        "\u{f0ac}",
+        tab.remote_uri.is_some() && !exact_bookmark,
+        PlaceTarget::Location(Location::Remote("network:///".into())),
+    ));
+
+    let visible = usize::from(areas.places.height);
+    areas.sidebar_scroll_limit = rows.len().saturating_sub(visible);
+    browser.sidebar_offset = browser.sidebar_offset.min(areas.sidebar_scroll_limit);
+    let (items, targets): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .skip(browser.sidebar_offset)
+        .take(visible)
+        .unzip();
+    areas.place_targets = targets;
+    frame.render_widget(List::new(items).block(block), sidebar);
 }
 
 pub(crate) fn draw(
@@ -581,7 +683,7 @@ pub(crate) fn draw(
     ])
     .areas(frame.area());
 
-    let split = browser.split.as_ref().filter(|_| body.width >= 68);
+    let split = browser.split.filter(|_| body.width >= 68);
     let sidebar_width = if body.width >= 56 && (split.is_none() || body.width >= 90) {
         20
     } else {
@@ -760,55 +862,7 @@ pub(crate) fn draw(
     }
 
     if sidebar_width > 0 {
-        let block = panel("", Borders::RIGHT);
-        areas.places = block.inner(sidebar);
-        let directory = &browser.tabs[active].directory;
-        let best = browser
-            .places
-            .iter()
-            .filter(|(_, path)| directory.starts_with(path))
-            .max_by_key(|(_, path)| path.components().count());
-        let heading = Style::default().fg(TEXT).add_modifier(Modifier::BOLD);
-        let mut items = vec![ListItem::new(" Places").style(heading)];
-        for place in &browser.places {
-            if place.0 == "File System" {
-                let trash_style = if browser.tabs[active].trash {
-                    Style::default().fg(TEXT).bg(SELECTED)
-                } else {
-                    Style::default()
-                };
-                items.push(ListItem::new("  \u{f1f8} Trash").style(trash_style));
-                items.push(ListItem::new(" Devices").style(heading));
-            }
-            let current = !browser.tabs[active].trash
-                && browser.tabs[active].remote_uri.is_none()
-                && best == Some(place);
-            let marker = if current { '▸' } else { ' ' };
-            let style = if current {
-                Style::default().fg(TEXT).bg(SELECTED)
-            } else {
-                Style::default()
-            };
-            let glyph = match place.0 {
-                "Home" => "",
-                "Desktop" => "",
-                "Downloads" => "",
-                "Music" => "",
-                "Pictures" => "",
-                "Videos" => "",
-                "File System" => "",
-                _ => "",
-            };
-            items.push(ListItem::new(format!("{marker} {glyph} {}", place.0)).style(style));
-        }
-        items.push(ListItem::new(" Network").style(heading));
-        let network_style = if browser.tabs[active].remote_uri.is_some() {
-            Style::default().fg(TEXT).bg(SELECTED)
-        } else {
-            Style::default()
-        };
-        items.push(ListItem::new("  \u{f0ac} Browse Network").style(network_style));
-        frame.render_widget(List::new(items).block(block), sidebar);
+        draw_sidebar(frame, sidebar, browser, &mut areas);
     }
 
     if let Some(split) = split {

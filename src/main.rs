@@ -163,6 +163,7 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Split {
     other: usize,
     active_left: bool,
@@ -201,6 +202,8 @@ struct Browser {
     clipboard: Option<Clipboard>,
     transfer: Option<Transfer>,
     places: Vec<(&'static str, PathBuf)>,
+    bookmarks: Vec<bookmarks::Bookmark>,
+    sidebar_offset: usize,
     input: Option<Input>,
     status: Option<String>,
     children: Vec<Child>,
@@ -228,6 +231,13 @@ impl Browser {
         }
         places.push(("File System", PathBuf::from("/")));
         let tab = Self::directory_tab(directory, false)?;
+        let (bookmarks, status) = match bookmarks::load() {
+            Ok(bookmarks) => (bookmarks, None),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("Could not load bookmarks: {error}")),
+            ),
+        };
         Ok(Self {
             tabs: vec![tab],
             active: 0,
@@ -238,8 +248,10 @@ impl Browser {
             clipboard: None,
             transfer: None,
             places,
+            bookmarks,
+            sidebar_offset: 0,
             input: None,
-            status: None,
+            status,
             children: Vec::new(),
             last_click: None,
         })
@@ -964,6 +976,40 @@ impl Browser {
         Ok(())
     }
 
+    fn bookmark_current(&mut self, remove: bool) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.listing.is_some() {
+            self.status = Some("Open a folder before changing its bookmark".into());
+            return Ok(());
+        }
+        let (bookmarks, changed) = if remove {
+            bookmarks::remove(&tab.location())?
+        } else {
+            bookmarks::add(tab.location(), tab.title())?
+        };
+        self.bookmarks = bookmarks;
+        self.status = Some(
+            match (remove, changed) {
+                (true, true) => "Bookmark removed",
+                (true, false) => "This folder has no bookmark",
+                (false, true) => "Bookmark added to Places",
+                (false, false) => "This folder is already bookmarked",
+            }
+            .into(),
+        );
+        Ok(())
+    }
+
+    fn visit_place(&mut self, target: &view::PlaceTarget) -> io::Result<()> {
+        match target {
+            view::PlaceTarget::Trash => self.open_trash(),
+            view::PlaceTarget::Location(Location::Local(path)) => self.navigate(path.clone()),
+            view::PlaceTarget::Location(Location::Remote(uri)) => {
+                self.request_directory(Location::Remote(uri.clone()), listing::Action::Navigate)
+            }
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
         if let Some(input) = &mut self.input {
             match (key.code, key.modifiers) {
@@ -1124,6 +1170,9 @@ impl Browser {
                 self.switch_tab(self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1));
             }
             (KeyCode::Char('l'), KeyModifiers::CONTROL) => self.edit_location(),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.bookmark_current(false)?,
+            (KeyCode::Char('d'), KeyModifiers::ALT) => self.bookmark_current(true)?,
+
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => self.edit_search(),
             (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
                 let tab = &mut self.tabs[self.active];
@@ -1171,7 +1220,7 @@ impl Browser {
         Ok(false)
     }
 
-    fn mouse(&mut self, mouse: MouseEvent, areas: Areas) -> io::Result<()> {
+    fn mouse(&mut self, mouse: MouseEvent, areas: &Areas) -> io::Result<()> {
         if self.input.is_some() || self.tabs[self.active].mount_prompt.is_some() {
             return Ok(());
         }
@@ -1259,16 +1308,15 @@ impl Browser {
 
             MouseEventKind::Down(MouseButton::Left) if areas.places.contains(point) => {
                 let row = usize::from(point.y - areas.places.y);
-                if row == self.places.len() {
-                    self.open_trash()?;
-                } else if row == self.places.len() + 4 {
-                    self.request_directory(
-                        Location::Remote("network:///".into()),
-                        listing::Action::Navigate,
-                    )?;
-                } else if let Some(index) = view::place_index(row, self.places.len()) {
-                    self.navigate(self.places[index].1.clone())?;
+                if let Some(Some(target)) = areas.place_targets.get(row) {
+                    self.visit_place(target)?;
                 }
+            }
+            MouseEventKind::ScrollUp if areas.places.contains(point) => {
+                self.sidebar_offset = self.sidebar_offset.saturating_sub(3);
+            }
+            MouseEventKind::ScrollDown if areas.places.contains(point) => {
+                self.sidebar_offset = (self.sidebar_offset + 3).min(areas.sidebar_scroll_limit);
             }
             MouseEventKind::Down(MouseButton::Left)
                 if files.contains(point) && self.tabs[self.active].listing.is_none() =>
@@ -1331,6 +1379,7 @@ impl Browser {
     }
 }
 
+mod bookmarks;
 mod icon_font;
 mod listing;
 mod mount;
@@ -1420,7 +1469,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
                     MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
                 ) =>
             {
-                browser.mouse(mouse, areas).map(|()| false)
+                browser.mouse(mouse, &areas).map(|()| false)
             }
             Event::Paste(text) => browser.paste_text(&text).map(|()| false),
             Event::Resize(_, _) => Ok(false),
