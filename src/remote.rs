@@ -7,13 +7,18 @@ use crate::Entry;
 pub(crate) fn list(uri: &str, show_hidden: bool, cancel: &Cancellable) -> io::Result<Vec<Entry>> {
     let root = File::for_uri(uri);
     let files = root.enumerate_children(
-        "standard::name,standard::display-name,standard::type,standard::target-uri,standard::is-hidden",
+        "standard::name,standard::display-name,standard::type,standard::size,standard::target-uri,standard::is-hidden",
         FileQueryInfoFlags::NONE,
         Some(cancel),
     ).map_err(io::Error::other)?;
     let mut entries = Vec::new();
     while let Some(info) = files.next_file(Some(cancel)).map_err(io::Error::other)? {
-        if !show_hidden && info.is_hidden() {
+        let hidden = if info.has_attribute("standard::is-hidden") {
+            info.is_hidden()
+        } else {
+            info.name().as_os_str().as_encoded_bytes().starts_with(b".")
+        };
+        if !show_hidden && hidden {
             continue;
         }
         let address = info.attribute_string("standard::target-uri").map_or_else(

@@ -308,7 +308,7 @@ impl Browser {
             .selected
             .iter()
             .filter_map(|&index| tab.entries[index].trashed.as_ref())
-            .map(|item| PathBuf::from(&item.uri))
+            .map(|item| Location::Remote(item.uri.clone()))
             .collect();
         if paths.is_empty() {
             self.status = Some("Select at least one item to restore".into());
@@ -816,7 +816,9 @@ impl Browser {
                 transfer::rename(&source, &path)?;
                 if let Some(clipboard) = &mut self.clipboard {
                     for queued in &mut clipboard.paths {
-                        if let Ok(relative) = queued.strip_prefix(&source) {
+                        if let Location::Local(queued) = queued
+                            && let Ok(relative) = queued.strip_prefix(&source)
+                        {
                             *queued = if relative.as_os_str().is_empty() {
                                 path.clone()
                             } else {
@@ -837,11 +839,17 @@ impl Browser {
         Ok(())
     }
 
-    fn selected_paths(&self) -> Vec<PathBuf> {
+    fn selected_paths(&self) -> Vec<Location> {
         let tab = &self.tabs[self.active];
         tab.selected
             .iter()
-            .map(|&index| tab.directory.join(&tab.entries[index].name))
+            .map(|&index| {
+                let entry = &tab.entries[index];
+                entry.remote_uri.as_ref().map_or_else(
+                    || Location::Local(tab.directory.join(&entry.name)),
+                    |uri| Location::Remote(uri.clone()),
+                )
+            })
             .collect()
     }
 
@@ -869,7 +877,7 @@ impl Browser {
         if let Some(clipboard) = &self.clipboard {
             self.transfer = Some(Transfer::paste(
                 clipboard,
-                self.tabs[self.active].directory.clone(),
+                self.tabs[self.active].location(),
             )?);
             self.status = None;
         } else {
@@ -1006,7 +1014,7 @@ impl Browser {
             && (matches!(
                 (key.code, key.modifiers),
                 (KeyCode::F(2) | KeyCode::F(7) | KeyCode::Delete, _)
-                    | (KeyCode::Char('c' | 'x' | 'v' | 'f'), KeyModifiers::CONTROL)
+                    | (KeyCode::Char('f'), KeyModifiers::CONTROL)
             ) || (matches!(key.code, KeyCode::Char('n' | 'N'))
                 && key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT))
         {
@@ -1305,6 +1313,7 @@ impl Browser {
 mod icon_font;
 mod listing;
 mod remote;
+mod remote_transfer;
 mod search;
 mod shell;
 mod sixel;

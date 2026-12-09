@@ -1,6 +1,7 @@
 use std::{
+    ffi::OsStr,
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -9,6 +10,15 @@ use std::{
     },
     thread,
 };
+
+use crate::{listing::Location, remote_transfer};
+
+fn argument(location: &Location) -> &OsStr {
+    match location {
+        Location::Local(path) => path.as_os_str(),
+        Location::Remote(uri) => OsStr::new(uri),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -31,11 +41,11 @@ impl Mode {
 
 pub(crate) struct Clipboard {
     pub mode: Mode,
-    pub paths: Vec<PathBuf>,
+    pub paths: Vec<Location>,
 }
 
 enum Update {
-    Item(PathBuf, io::Result<()>),
+    Item(Location, io::Result<()>),
     Finished,
 }
 
@@ -50,33 +60,42 @@ pub(crate) struct Transfer {
 }
 
 impl Transfer {
-    pub(crate) fn paste(clipboard: &Clipboard, destination: PathBuf) -> io::Result<Self> {
+    pub(crate) fn paste(clipboard: &Clipboard, destination: Location) -> io::Result<Self> {
         let mode = clipboard.mode;
         Self::start(mode, clipboard.paths.clone(), move |source| {
-            transfer_item(mode, source, &destination)
+            if let (Location::Local(source), Location::Local(destination)) = (source, &destination)
+            {
+                transfer_item(mode, source, destination)
+            } else {
+                remote_transfer::transfer(mode, source, &destination)
+            }
         })
     }
 
-    pub(crate) fn trash(paths: Vec<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn trash(paths: Vec<Location>) -> io::Result<Self> {
         Self::start(Mode::Trash, paths, |source| {
-            check_output(Command::new("gio").args(["trash", "--"]).arg(source))
+            check_output(
+                Command::new("gio")
+                    .args(["trash", "--"])
+                    .arg(argument(source)),
+            )
         })
     }
 
-    pub(crate) fn restore(paths: Vec<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn restore(paths: Vec<Location>) -> io::Result<Self> {
         Self::start(Mode::Restore, paths, |source| {
             check_output(
                 Command::new("gio")
                     .args(["trash", "--restore", "--"])
-                    .arg(source),
+                    .arg(argument(source)),
             )
         })
     }
 
     fn start(
         mode: Mode,
-        paths: Vec<PathBuf>,
-        operation: impl Fn(&Path) -> io::Result<()> + Send + 'static,
+        paths: Vec<Location>,
+        operation: impl Fn(&Location) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let total = paths.len();
         let (send, updates) = mpsc::channel();
@@ -144,13 +163,15 @@ impl Transfer {
                 Ok(Update::Item(source, Err(error))) => {
                     self.failed += 1;
                     self.first_error.get_or_insert_with(|| {
-                        format!(
-                            "{}: {error}",
-                            source
+                        let label = match &source {
+                            Location::Local(path) => path
                                 .file_name()
-                                .unwrap_or(source.as_os_str())
+                                .unwrap_or(path.as_os_str())
                                 .to_string_lossy()
-                        )
+                                .replace(char::is_control, "�"),
+                            Location::Remote(_) => source.label(),
+                        };
+                        format!("{label}: {error}").replace(char::is_control, "�")
                     });
                 }
                 Ok(Update::Finished) => {
