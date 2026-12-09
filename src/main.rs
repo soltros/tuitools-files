@@ -29,13 +29,16 @@ struct Entry {
     directory: bool,
     metadata: Option<fs::Metadata>,
     trashed: Option<trash::Item>,
+    remote_uri: Option<String>,
 }
 
 impl Entry {
     fn identity(&self) -> &OsStr {
         self.trashed
             .as_ref()
-            .map_or(self.name.as_os_str(), |item| OsStr::new(&item.uri))
+            .map(|item| &item.uri)
+            .or(self.remote_uri.as_ref())
+            .map_or(self.name.as_os_str(), OsStr::new)
     }
 
     fn from_path(name: OsString, path: &Path) -> Self {
@@ -48,6 +51,7 @@ impl Entry {
             directory,
             metadata,
             trashed: None,
+            remote_uri: None,
         }
     }
 }
@@ -61,8 +65,9 @@ struct Tab {
     icons: bool,
     tile_columns: usize,
     tile_offset: usize,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    back: Vec<Location>,
+    forward: Vec<Location>,
+    remote_uri: Option<String>,
     show_hidden: bool,
     search: Option<Search>,
     listing: Option<listing::Job>,
@@ -85,6 +90,7 @@ impl Tab {
             tile_offset: 0,
             back: Vec::new(),
             forward: Vec::new(),
+            remote_uri: None,
             show_hidden,
             search: None,
             listing: None,
@@ -125,9 +131,27 @@ impl Tab {
         }
     }
 
+    fn location(&self) -> Location {
+        self.remote_uri.as_ref().map_or_else(
+            || Location::Local(self.directory.clone()),
+            |uri| Location::Remote(uri.clone()),
+        )
+    }
+
     fn title(&self) -> String {
         if self.trash {
             return "Trash".into();
+        }
+        if let Some(uri) = &self.remote_uri {
+            return if uri == "network:///" {
+                "Network".into()
+            } else {
+                uri.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(uri)
+                    .replace(char::is_control, "�")
+            };
         }
         self.directory
             .file_name()
@@ -222,11 +246,25 @@ impl Browser {
     fn directory_tab(directory: PathBuf, show_hidden: bool) -> io::Result<Tab> {
         let mut tab = Tab::new(directory.clone(), Vec::new(), show_hidden);
         tab.listing = Some(listing::Job::start(
-            directory,
+            Location::Local(directory),
             listing::Action::Refresh(None),
             show_hidden,
         )?);
         Ok(tab)
+    }
+
+    fn duplicate_location(tab: &Tab) -> io::Result<Tab> {
+        let target = tab
+            .listing
+            .as_ref()
+            .map_or_else(|| tab.location(), |job| job.target.clone());
+        let mut new_tab = Tab::new(tab.directory.clone(), Vec::new(), tab.show_hidden);
+        new_tab.listing = Some(listing::Job::start(
+            target,
+            listing::Action::Refresh(None),
+            tab.show_hidden,
+        )?);
+        Ok(new_tab)
     }
 
     fn new_tab(&mut self) -> io::Result<()> {
@@ -234,9 +272,7 @@ impl Browser {
         if tab.trash {
             return self.new_trash_tab();
         }
-        let directory = tab.listing.as_ref().map_or(&tab.directory, |job| &job.path);
-        self.tabs
-            .push(Self::directory_tab(directory.clone(), tab.show_hidden)?);
+        self.tabs.push(Self::duplicate_location(tab)?);
         self.switch_tab(self.tabs.len() - 1);
         Ok(())
     }
@@ -254,7 +290,7 @@ impl Browser {
         let mut tab = Tab::new(directory.clone(), Vec::new(), true);
         tab.trash = true;
         tab.listing = Some(listing::Job::start(
-            directory,
+            Location::Local(directory),
             listing::Action::Trash,
             true,
         )?);
@@ -288,10 +324,8 @@ impl Browser {
             let other = if self.tabs.len() > 1 {
                 if self.active == 0 { 1 } else { self.active - 1 }
             } else {
-                let tab = &self.tabs[self.active];
-                let directory = tab.listing.as_ref().map_or(&tab.directory, |job| &job.path);
                 self.tabs
-                    .push(Self::directory_tab(directory.clone(), tab.show_hidden)?);
+                    .push(Self::duplicate_location(&self.tabs[self.active])?);
                 1
             };
             self.split = Some(Split {
@@ -361,7 +395,7 @@ impl Browser {
         }
         if tab.trash {
             tab.listing = Some(listing::Job::start(
-                tab.directory.clone(),
+                Location::Local(tab.directory.clone()),
                 listing::Action::Trash,
                 true,
             )?);
@@ -371,7 +405,7 @@ impl Browser {
             return Self::start_search(tab, search.query.clone(), show_hidden);
         }
         tab.listing = Some(listing::Job::start(
-            tab.directory.clone(),
+            tab.location(),
             listing::Action::Refresh(None),
             show_hidden,
         )?);
@@ -420,7 +454,11 @@ impl Browser {
         Ok(())
     }
 
-    fn request_directory(&mut self, directory: PathBuf, action: listing::Action) -> io::Result<()> {
+    fn request_directory(
+        &mut self,
+        directory: Location,
+        action: listing::Action,
+    ) -> io::Result<()> {
         let tab = &mut self.tabs[self.active];
         tab.listing = Some(listing::Job::start(directory, action, tab.show_hidden)?);
         if let Some(search) = &mut tab.search {
@@ -433,13 +471,14 @@ impl Browser {
 
     fn navigate(&mut self, directory: PathBuf) -> io::Result<()> {
         if !self.tabs[self.active].trash
+            && self.tabs[self.active].remote_uri.is_none()
             && directory == self.tabs[self.active].directory
             && self.tabs[self.active].listing.is_none()
         {
             self.exit_search()?;
             return Ok(());
         }
-        self.request_directory(directory, listing::Action::Navigate)
+        self.request_directory(Location::Local(directory), listing::Action::Navigate)
     }
 
     fn poll_directories(&mut self) -> bool {
@@ -457,7 +496,7 @@ impl Browser {
                 Err(error) => {
                     if index == self.active {
                         self.status =
-                            Some(format!("Could not open {}: {error}", job.path.display()));
+                            Some(format!("Could not open {}: {error}", job.target.label()));
                     }
                     continue;
                 }
@@ -465,21 +504,28 @@ impl Browser {
             match &job.action {
                 listing::Action::Trash => Self::apply_refresh(tab, entries, true, None),
                 listing::Action::Refresh(preferred) => {
-                    tab.directory = directory;
+                    Self::set_location(tab, directory);
                     Self::apply_refresh(tab, entries, job.show_hidden, preferred.as_ref());
                 }
                 _ => {
                     tab.search = None;
                     let from_trash = std::mem::take(&mut tab.trash);
-                    let previous = std::mem::replace(&mut tab.directory, directory);
-                    let preferred = previous
-                        .strip_prefix(&tab.directory)
-                        .ok()
-                        .and_then(|relative| relative.components().next())
-                        .map(|component| component.as_os_str().to_os_string());
+                    let previous = tab.location();
+                    let changed_location = previous != directory;
+                    let preferred = if let (Location::Local(old), Location::Local(new)) =
+                        (&previous, &directory)
+                    {
+                        old.strip_prefix(new)
+                            .ok()
+                            .and_then(|relative| relative.components().next())
+                            .map(|component| component.as_os_str().to_os_string())
+                    } else {
+                        None
+                    };
+                    Self::set_location(tab, directory);
                     Self::set_listing(tab, entries, preferred.as_ref());
                     match job.action {
-                        listing::Action::Navigate if !from_trash && previous != tab.directory => {
+                        listing::Action::Navigate if !from_trash && changed_location => {
                             tab.back.push(previous);
                             tab.forward.clear();
                         }
@@ -500,6 +546,16 @@ impl Browser {
             }
         }
         changed
+    }
+
+    fn set_location(tab: &mut Tab, location: Location) {
+        match location {
+            Location::Local(path) => {
+                tab.directory = path;
+                tab.remote_uri = None;
+            }
+            Location::Remote(uri) => tab.remote_uri = Some(uri),
+        }
     }
 
     fn start_search(tab: &mut Tab, query: String, show_hidden: bool) -> io::Result<()> {
@@ -524,7 +580,7 @@ impl Browser {
         if tab.search.is_none() {
             return Ok(false);
         }
-        self.request_directory(tab.directory.clone(), listing::Action::LeaveSearch)?;
+        self.request_directory(tab.location(), listing::Action::LeaveSearch)?;
         Ok(true)
     }
 
@@ -586,6 +642,12 @@ impl Browser {
         if self.tabs[self.active].trash {
             return self.navigate(self.tabs[self.active].directory.clone());
         }
+        if let Some(uri) = &self.tabs[self.active].remote_uri {
+            if let Some(parent) = remote::parent(uri) {
+                return self.request_directory(Location::Remote(parent), listing::Action::Navigate);
+            }
+            return Ok(());
+        }
         if let Some(parent) = self.tabs[self.active].directory.parent() {
             self.navigate(parent.to_path_buf())?;
         }
@@ -602,19 +664,32 @@ impl Browser {
             .selected()
             .and_then(|index| self.tabs[self.active].entries.get(index))
         {
+            if let Some(uri) = &entry.remote_uri {
+                let uri = uri.clone();
+                if entry.directory {
+                    return self
+                        .request_directory(Location::Remote(uri), listing::Action::Navigate);
+                }
+                return self.launch(&uri);
+            }
             let path = self.tabs[self.active].directory.join(&entry.name);
             if entry.directory {
                 self.navigate(path)?;
             } else {
-                let child = Command::new("xdg-open")
-                    .arg(&path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                self.children.push(child);
+                self.launch(path.as_os_str())?;
             }
         }
+        Ok(())
+    }
+
+    fn launch(&mut self, target: impl AsRef<OsStr>) -> io::Result<()> {
+        let child = Command::new("xdg-open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        self.children.push(child);
         Ok(())
     }
 
@@ -638,13 +713,15 @@ impl Browser {
     }
 
     fn edit_location(&mut self) {
-        self.start_input(
-            InputAction::Location,
-            self.tabs[self.active]
-                .directory
-                .to_string_lossy()
-                .into_owned(),
-        );
+        let tab = &self.tabs[self.active];
+        let location = if tab.trash {
+            "trash:///".to_owned()
+        } else {
+            tab.remote_uri
+                .clone()
+                .unwrap_or_else(|| tab.directory.to_string_lossy().into_owned())
+        };
+        self.start_input(InputAction::Location, location);
     }
 
     fn start_input(&mut self, action: InputAction, text: String) {
@@ -686,6 +763,29 @@ impl Browser {
         if matches!(input.action, InputAction::Location) {
             if input.text == "trash:///" {
                 return self.open_trash();
+            }
+            if input.text.starts_with("file://") {
+                let path = gio::prelude::FileExt::path(&gio::File::for_uri(&input.text))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "Invalid file URI")
+                    })?;
+                return self.navigate(path);
+            }
+            if input.text.contains("://") {
+                return self.request_directory(
+                    Location::Remote(input.text.clone()),
+                    listing::Action::Navigate,
+                );
+            }
+            if let Some(uri) = &tab.remote_uri
+                && !input.text.starts_with('/')
+            {
+                let parent = gio::File::for_uri(uri);
+                let child = gio::prelude::FileExt::resolve_relative_path(&parent, &input.text);
+                return self.request_directory(
+                    Location::Remote(gio::prelude::FileExt::uri(&child).to_string()),
+                    listing::Action::Navigate,
+                );
             }
             let path = tab.directory.join(&input.text);
             return self.navigate(path);
@@ -820,7 +920,7 @@ impl Browser {
         if tab.shell_visible {
             tab.shell_visible = false;
             self.shell_focused = false;
-        } else if tab.trash || tab.listing.is_some() {
+        } else if tab.trash || tab.remote_uri.is_some() || tab.listing.is_some() {
             self.status = Some("Open a local folder before starting a shell".into());
         } else {
             if tab.shell.as_ref().is_none_or(shell::Shell::ended) {
@@ -900,6 +1000,17 @@ impl Browser {
                     | (KeyCode::Char('n' | 'N'), _)
             )
         {
+            return Ok(false);
+        }
+        if self.tabs[self.active].remote_uri.is_some()
+            && (matches!(
+                (key.code, key.modifiers),
+                (KeyCode::F(2) | KeyCode::F(7) | KeyCode::Delete, _)
+                    | (KeyCode::Char('c' | 'x' | 'v' | 'f'), KeyModifiers::CONTROL)
+            ) || (matches!(key.code, KeyCode::Char('n' | 'N'))
+                && key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT))
+        {
+            self.status = Some("This action currently needs a local folder".into());
             return Ok(false);
         }
         if self.tabs[self.active].trash {
@@ -1084,7 +1195,8 @@ impl Browser {
             }
             MouseEventKind::Down(MouseButton::Left)
                 if areas.search_button.contains(point)
-                    && self.tabs[self.active].listing.is_none() =>
+                    && self.tabs[self.active].listing.is_none()
+                    && self.tabs[self.active].remote_uri.is_none() =>
             {
                 self.edit_search()
             }
@@ -1120,6 +1232,11 @@ impl Browser {
                 let row = usize::from(point.y - areas.places.y);
                 if row == self.places.len() {
                     self.open_trash()?;
+                } else if row == self.places.len() + 4 {
+                    self.request_directory(
+                        Location::Remote("network:///".into()),
+                        listing::Action::Navigate,
+                    )?;
                 } else if let Some(index) = view::place_index(row, self.places.len()) {
                     self.navigate(self.places[index].1.clone())?;
                 }
@@ -1187,11 +1304,13 @@ impl Browser {
 
 mod icon_font;
 mod listing;
+mod remote;
 mod search;
 mod shell;
 mod sixel;
 mod transfer;
 mod trash;
+use listing::Location;
 use search::Search;
 mod view;
 use transfer::{Clipboard, Mode, Transfer};
@@ -1356,7 +1475,7 @@ mod tests {
         wait_for_listing(&mut browser);
         assert_eq!(browser.tabs[0].directory, two.canonicalize().unwrap());
         assert_eq!(browser.tabs[0].entries[0].name, "file");
-        assert_eq!(browser.tabs[0].back, std::slice::from_ref(&original));
+        assert!(browser.tabs[0].back == [Location::Local(original.clone())]);
 
         browser.navigate(root.path().join("missing")).unwrap();
         wait_for_listing(&mut browser);
@@ -1390,6 +1509,7 @@ mod tests {
                 directory: false,
                 metadata: None,
                 trashed: None,
+                remote_uri: None,
             })
             .collect();
         Tab::new(PathBuf::from("/"), entries, false)

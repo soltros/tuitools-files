@@ -23,6 +23,7 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | F2 | Rename the selected item |
 | F7 or Ctrl+Shift+N | Create a folder |
 | Delete | Move the selection to the desktop Trash using `gio` |
+| Click Browse Network or enter a GVfs URI | Open available network locations and shares |
 | Click Trash or enter `trash:///` | Browse the desktop Trash in a tab |
 | R or click Restore in Trash | Restore the selection to its original location |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, and paste local files across tabs or panes |
@@ -52,4 +53,4 @@ Pass a local directory or omit it to start in the current directory. Files open 
 
 The browser opens with one file pane in Icons view, with blue Nerd Font folder glyphs and filenames underneath. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view uses smooth Sixel images in Foot when terminal pixel dimensions are available. Other terminals get larger tiles rasterized from the same installed Nerd Font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
 
-The embedded shell starts in the current folder and stays running when hidden. Each tab has its own session and shell directory. Local transfers use GNU coreutils and skip destination name conflicts. Trash browsing requires GVfs on the desktop D-Bus session. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
+The embedded shell starts in the current folder and stays running when hidden. Each tab has its own session and shell directory. Local transfers use GNU coreutils and skip destination name conflicts. Trash and network browsing use GVfs on the desktop D-Bus session. Install the GVfs backend for the protocol you use. Network browsing can open shares the session can already access. Mount authentication and network file operations are pending. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.

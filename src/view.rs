@@ -73,9 +73,10 @@ fn display_path(tab: &Tab) -> String {
     if tab.trash {
         return "Trash".into();
     }
-    tab.directory
-        .to_string_lossy()
-        .replace(char::is_control, "�")
+    if tab.remote_uri.as_deref() == Some("network:///") {
+        return "Network".into();
+    }
+    tab.location().label()
 }
 
 fn field(text: &str, width: usize) -> String {
@@ -494,6 +495,11 @@ fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
             "File"
         };
         lines.push(Line::styled(kind, Style::default().fg(ACCENT)));
+        if let Some(uri) = &entry.remote_uri {
+            lines.push(Line::default());
+            lines.push(Line::styled("Address", Style::default().fg(ACCENT)));
+            lines.push(Line::from(uri.replace(char::is_control, "�")));
+        }
         if let Some(original) = entry
             .trashed
             .as_ref()
@@ -634,7 +640,7 @@ pub(crate) fn draw(
                     .centered(),
                 areas.restore_button,
             );
-        } else if !tab.trash && location.width >= 10 {
+        } else if !tab.trash && tab.remote_uri.is_none() && location.width >= 10 {
             areas.search_button = Rect::new(location.right() - 4, location.y, 4, location.height);
             location.width -= 4;
             frame.render_widget(
@@ -644,7 +650,7 @@ pub(crate) fn draw(
                 areas.search_button,
             );
         }
-        if location.width >= 87 && !tab.trash {
+        if location.width >= 87 && !tab.trash && tab.remote_uri.is_none() {
             areas.shell_button = Rect::new(location.right() - 12, location.y, 12, location.height);
             location.width -= 12;
             let label = if tab.shell_visible {
@@ -767,7 +773,9 @@ pub(crate) fn draw(
                 items.push(ListItem::new("  \u{f1f8} Trash").style(trash_style));
                 items.push(ListItem::new(" Devices").style(heading));
             }
-            let current = !browser.tabs[active].trash && best == Some(place);
+            let current = !browser.tabs[active].trash
+                && browser.tabs[active].remote_uri.is_none()
+                && best == Some(place);
             let marker = if current { '▸' } else { ' ' };
             let style = if current {
                 Style::default().fg(TEXT).bg(SELECTED)
@@ -786,6 +794,13 @@ pub(crate) fn draw(
             };
             items.push(ListItem::new(format!("{marker} {glyph} {}", place.0)).style(style));
         }
+        items.push(ListItem::new(" Network").style(heading));
+        let network_style = if browser.tabs[active].remote_uri.is_some() {
+            Style::default().fg(TEXT).bg(SELECTED)
+        } else {
+            Style::default()
+        };
+        items.push(ListItem::new("  \u{f0ac} Browse Network").style(network_style));
         frame.render_widget(List::new(items).block(block), sidebar);
     }
 
@@ -859,7 +874,7 @@ pub(crate) fn draw(
         let path = if tab.trash && matches!(job.action, crate::listing::Action::Trash) {
             "Trash".to_owned()
         } else {
-            job.path.to_string_lossy().replace(char::is_control, "�")
+            job.target.label()
         };
         format!(" Loading {path}  │  Esc to cancel")
     } else if tab.trash {

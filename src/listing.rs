@@ -9,7 +9,24 @@ use std::{
     thread,
 };
 
-use crate::{Browser, Entry};
+use crate::{Browser, Entry, remote};
+use gio::prelude::CancellableExt;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Location {
+    Local(PathBuf),
+    Remote(String),
+}
+
+impl Location {
+    pub fn label(&self) -> String {
+        let value = match self {
+            Self::Local(path) => path.to_string_lossy(),
+            Self::Remote(uri) => std::borrow::Cow::Borrowed(uri.as_str()),
+        };
+        value.replace(char::is_control, "�")
+    }
+}
 
 pub(crate) enum Action {
     Navigate,
@@ -21,43 +38,50 @@ pub(crate) enum Action {
 }
 
 pub(crate) struct Job {
-    pub path: PathBuf,
+    pub target: Location,
     pub action: Action,
     pub show_hidden: bool,
-    rx: Receiver<io::Result<(PathBuf, Vec<Entry>)>>,
+    rx: Receiver<io::Result<(Location, Vec<Entry>)>>,
     cancel: Arc<AtomicBool>,
+    gio_cancel: gio::Cancellable,
 }
 
 impl Job {
-    pub fn start(path: PathBuf, action: Action, show_hidden: bool) -> io::Result<Self> {
+    pub fn start(target: Location, action: Action, show_hidden: bool) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancellation = Arc::clone(&cancel);
-        let target = path.clone();
+        let worker_target = target.clone();
+        let gio_cancel = gio::Cancellable::new();
+        let worker_gio_cancel = gio_cancel.clone();
         let is_trash = matches!(action, Action::Trash);
         thread::Builder::new()
             .name("directory-listing".into())
             .spawn(move || {
-                let result = if is_trash {
-                    crate::trash::list(&cancellation).map(|entries| (target, entries))
-                } else {
-                    target.canonicalize().and_then(|resolved| {
+                let result = match worker_target {
+                    target if is_trash => {
+                        crate::trash::list(&cancellation).map(|entries| (target, entries))
+                    }
+                    Location::Local(path) => path.canonicalize().and_then(|resolved| {
                         Browser::read(&resolved, show_hidden, &cancellation)
-                            .map(|entries| (resolved, entries))
-                    })
+                            .map(|entries| (Location::Local(resolved), entries))
+                    }),
+                    Location::Remote(uri) => remote::list(&uri, show_hidden, &worker_gio_cancel)
+                        .map(|entries| (Location::Remote(uri), entries)),
                 };
                 let _ = tx.send(result);
             })?;
         Ok(Self {
-            path,
+            target,
             action,
             show_hidden,
             rx,
             cancel,
+            gio_cancel,
         })
     }
 
-    pub fn poll(&self) -> Option<io::Result<(PathBuf, Vec<Entry>)>> {
+    pub fn poll(&self) -> Option<io::Result<(Location, Vec<Entry>)>> {
         match self.rx.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -71,5 +95,6 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.gio_cancel.cancel();
     }
 }

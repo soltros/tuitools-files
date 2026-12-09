@@ -36,6 +36,7 @@ pub(crate) fn list(cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
             directory: info.file_type() == FileType::Directory,
             metadata: None,
             trashed: Some(Item { uri, original }),
+            remote_uri: None,
         });
     }
     entries.sort_by(|left, right| {
