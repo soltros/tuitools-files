@@ -8,3 +8,5 @@ description = "A Ratatui file manager for Hyprland"
 crossterm = "0.29"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
+time = "0.3"
+libc = "0.2"

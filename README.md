@@ -28,7 +28,9 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Ctrl+Page Up, Ctrl+Page Down | Switch tabs |
 | Click a tab or scroll over the tab bar | Switch tabs with the mouse |
 | Ctrl+H | Show or hide dotfiles |
+| F3 or click Split | Toggle an optional second file pane |
+| Tab or click a pane | Switch focus between split panes |
 | F5 | Refresh the listing |
 | Q or Esc | Quit |
 
-The current build is a single-pane local browser with a Places sidebar and independent tab history. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
+The browser opens with one file pane. F3 shows a second pane when the terminal is wide enough. Wider windows show size, UTC modification date, and Unix permissions, plus an Info sidebar with a short preview for UTF-8 text files. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.

@@ -17,16 +17,15 @@ use crossterm::{
     execute,
 };
 use ratatui::{
-    DefaultTerminal, Frame,
-    layout::{Constraint, Layout, Position, Rect},
-    style::{Modifier, Style},
-    widgets::{Block, List, ListItem, ListState, Paragraph},
+    DefaultTerminal,
+    layout::{Position, Rect},
+    widgets::ListState,
 };
-use unicode_width::UnicodeWidthStr;
 
 struct Entry {
     name: OsString,
     directory: bool,
+    metadata: Option<fs::Metadata>,
 }
 
 struct Tab {
@@ -95,9 +94,16 @@ impl Tab {
     }
 }
 
+struct Split {
+    other: usize,
+    active_left: bool,
+}
+
 struct Browser {
     tabs: Vec<Tab>,
     active: usize,
+    split: Option<Split>,
+    preview: view::Preview,
     places: Vec<(&'static str, PathBuf)>,
     location: Option<String>,
     status: Option<String>,
@@ -129,6 +135,8 @@ impl Browser {
         Ok(Self {
             tabs: vec![Tab::new(directory, entries, false)],
             active: 0,
+            split: None,
+            preview: view::Preview::default(),
             places,
             location: None,
             status: None,
@@ -140,15 +148,41 @@ impl Browser {
     fn new_tab(&mut self) -> io::Result<()> {
         let directory = self.tabs[self.active].directory.clone();
         let entries = Self::read(&directory, self.tabs[self.active].show_hidden)?;
-        self.tabs.insert(
-            self.active + 1,
-            Tab::new(directory, entries, self.tabs[self.active].show_hidden),
-        );
-        self.switch_tab(self.active + 1);
+        self.tabs.push(Tab::new(
+            directory,
+            entries,
+            self.tabs[self.active].show_hidden,
+        ));
+        self.switch_tab(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    fn toggle_split(&mut self) -> io::Result<()> {
+        if self.split.take().is_none() {
+            let other = if self.tabs.len() > 1 {
+                if self.active == 0 { 1 } else { self.active - 1 }
+            } else {
+                let tab = &self.tabs[self.active];
+                let entries = Self::read(&tab.directory, tab.show_hidden)?;
+                self.tabs
+                    .push(Tab::new(tab.directory.clone(), entries, tab.show_hidden));
+                1
+            };
+            self.split = Some(Split {
+                other,
+                active_left: true,
+            });
+        }
         Ok(())
     }
 
     fn switch_tab(&mut self, index: usize) {
+        if let Some(split) = &mut self.split
+            && index == split.other
+        {
+            split.other = self.active;
+            split.active_left = !split.active_left;
+        }
         self.active = index;
         self.status = None;
         self.last_click = None;
@@ -163,6 +197,7 @@ impl Browser {
                 entries.push(Entry {
                     name,
                     directory: item.path().is_dir(),
+                    metadata: fs::symlink_metadata(item.path()).ok(),
                 });
             }
         }
@@ -333,13 +368,25 @@ impl Browser {
         match (key.code, key.modifiers) {
             (KeyCode::Char('q') | KeyCode::Esc, KeyModifiers::NONE)
             | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
+            (KeyCode::F(3), _) => self.toggle_split()?,
+            (KeyCode::Tab, KeyModifiers::NONE) if self.split.is_some() => {
+                if let Some(split) = &self.split {
+                    self.switch_tab(split.other);
+                }
+            }
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => self.new_tab()?,
             (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
                 if self.tabs.len() == 1 {
                     return Ok(true);
                 }
+                let next = self
+                    .split
+                    .take()
+                    .map_or(self.active.min(self.tabs.len() - 2), |split| {
+                        split.other - usize::from(split.other > self.active)
+                    });
                 self.tabs.remove(self.active);
-                self.switch_tab(self.active.min(self.tabs.len() - 1));
+                self.switch_tab(next);
             }
             (KeyCode::Tab | KeyCode::PageDown, KeyModifiers::CONTROL) => {
                 self.switch_tab((self.active + 1) % self.tabs.len());
@@ -389,6 +436,24 @@ impl Browser {
         }
 
         let point = Position::new(mouse.column, mouse.row);
+        let pane = areas
+            .panes
+            .iter()
+            .flatten()
+            .find(|pane| pane.outer.contains(point))
+            .copied();
+        if let Some(pane) = pane
+            && pane.tab != self.active
+            && matches!(
+                mouse.kind,
+                MouseEventKind::Down(MouseButton::Left)
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollUp
+            )
+        {
+            self.switch_tab(pane.tab);
+        }
+        let files = pane.map_or(Rect::default(), |pane| pane.rows);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if areas.tabs.contains(point) => {
                 let index = areas.first_tab + usize::from((point.x - areas.tabs.x) / TAB_WIDTH);
@@ -396,17 +461,29 @@ impl Browser {
                     self.switch_tab(index);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left) if areas.split_button.contains(point) => {
+                self.toggle_split()?;
+            }
             MouseEventKind::Down(MouseButton::Left) if areas.location.contains(point) => {
-                self.edit_location()
+                match point.x - areas.location.x {
+                    0..=8 if areas.toolbar => self.history(true)?,
+                    9..=19 if areas.toolbar => self.history(false)?,
+                    20..=25 if areas.toolbar => self.parent()?,
+                    26..=33 if areas.toolbar => {
+                        if let Some(home) = env::home_dir() {
+                            self.navigate(home)?;
+                        }
+                    }
+                    _ => self.edit_location(),
+                }
             }
             MouseEventKind::Down(MouseButton::Left) if areas.places.contains(point) => {
                 if let Some((_, place)) = self.places.get(usize::from(point.y - areas.places.y)) {
                     self.navigate(place.clone())?;
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if areas.files.contains(point) => {
-                let index =
-                    self.tabs[self.active].cursor.offset() + usize::from(point.y - areas.files.y);
+            MouseEventKind::Down(MouseButton::Left) if files.contains(point) => {
+                let index = self.tabs[self.active].cursor.offset() + usize::from(point.y - files.y);
                 if index < self.tabs[self.active].entries.len() {
                     self.tabs[self.active].select(index, mouse.modifiers);
                     let double_click = self.last_click.take().is_some_and(|(previous, time)| {
@@ -427,11 +504,11 @@ impl Browser {
             MouseEventKind::ScrollUp if areas.tabs.contains(point) => {
                 self.switch_tab(self.active.saturating_sub(1));
             }
-            MouseEventKind::ScrollDown if areas.files.contains(point) => {
+            MouseEventKind::ScrollDown if files.contains(point) => {
                 self.last_click = None;
                 self.tabs[self.active].move_cursor(3, KeyModifiers::CONTROL);
             }
-            MouseEventKind::ScrollUp if areas.files.contains(point) => {
+            MouseEventKind::ScrollUp if files.contains(point) => {
                 self.last_click = None;
                 self.tabs[self.active].move_cursor(-3, KeyModifiers::CONTROL);
             }
@@ -441,134 +518,8 @@ impl Browser {
     }
 }
 
-const TAB_WIDTH: u16 = 20;
-
-fn visible_tabs(area: Rect) -> usize {
-    usize::from(area.width / TAB_WIDTH).max(1)
-}
-
-#[derive(Clone, Copy, Default)]
-struct Areas {
-    location: Rect,
-    tabs: Rect,
-    first_tab: usize,
-    places: Rect,
-    files: Rect,
-}
-
-fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
-    let [location, tabs, body, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(u16::from(
-            browser.tabs.len() > 1 && frame.area().height >= 5,
-        )),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .areas(frame.area());
-    let [sidebar, file_area] = Layout::horizontal([
-        Constraint::Length(if body.width >= 56 { 19 } else { 0 }),
-        Constraint::Min(0),
-    ])
-    .areas(body);
-
-    if let Some(input) = &browser.location {
-        let input = input.replace(char::is_control, "�");
-        let width = u16::try_from(input.width()).unwrap_or(u16::MAX);
-        let offset = width.saturating_sub(location.width.saturating_sub(1));
-        frame.render_widget(Paragraph::new(input).scroll((0, offset)), location);
-        if location.width > 0 && location.height > 0 {
-            frame.set_cursor_position((location.x + width - offset, location.y));
-        }
-    } else {
-        let path = browser.tabs[browser.active]
-            .directory
-            .to_string_lossy()
-            .replace(char::is_control, "�");
-        frame.render_widget(
-            Paragraph::new(path).style(Style::default().add_modifier(Modifier::BOLD)),
-            location,
-        );
-    }
-
-    let places_block = Block::bordered().title("Places");
-    let files_block = Block::bordered().title("Files");
-    let visible = visible_tabs(tabs);
-    let first_tab = browser.active.saturating_add(1).saturating_sub(visible);
-    if tabs.height > 0 {
-        for (slot, tab) in browser
-            .tabs
-            .iter()
-            .skip(first_tab)
-            .take(visible)
-            .enumerate()
-        {
-            let x = tabs.x + slot as u16 * TAB_WIDTH;
-            let area = Rect::new(x, tabs.y, TAB_WIDTH.min(tabs.right() - x), 1);
-            let style = if first_tab + slot == browser.active {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            frame.render_widget(
-                Paragraph::new(format!(" {} ", tab.title())).style(style),
-                area,
-            );
-        }
-    }
-    let areas = Areas {
-        tabs,
-        first_tab,
-        location,
-        places: places_block.inner(sidebar),
-        files: files_block.inner(file_area),
-    };
-    if sidebar.width > 0 {
-        frame.render_widget(
-            List::new(browser.places.iter().map(|(name, _)| *name)).block(places_block),
-            sidebar,
-        );
-    }
-
-    let tab = &mut browser.tabs[browser.active];
-    if tab.entries.is_empty() {
-        frame.render_widget(Paragraph::new("Empty folder").block(files_block), file_area);
-    } else {
-        let items = tab.entries.iter().enumerate().map(|(index, entry)| {
-            let mut label = entry.name.to_string_lossy().replace(char::is_control, "�");
-            if entry.directory {
-                label.push('/');
-            }
-            let marker = if tab.selected.contains(&index) {
-                "* "
-            } else {
-                "  "
-            };
-            ListItem::new(format!("{marker}{label}"))
-        });
-        frame.render_stateful_widget(
-            List::new(items)
-                .block(files_block)
-                .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
-            file_area,
-            &mut tab.cursor,
-        );
-    }
-
-    let help = if browser.location.is_some() {
-        "Enter Go   Esc Cancel   Ctrl+U Clear".to_owned()
-    } else {
-        format!(
-            "{} selected   Enter Open   Ctrl+L Location   Ctrl+T New tab   Q Quit",
-            tab.selected.len()
-        )
-    };
-    frame.render_widget(
-        Paragraph::new(browser.status.as_deref().unwrap_or(&help)),
-        footer,
-    );
-    areas
-}
+mod view;
+use view::{Areas, TAB_WIDTH, draw, visible_tabs};
 
 fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
     loop {
@@ -648,6 +599,7 @@ mod tests {
             .map(|index| Entry {
                 name: index.to_string().into(),
                 directory: false,
+                metadata: None,
             })
             .collect();
         Tab::new(PathBuf::from("/"), entries, false)
