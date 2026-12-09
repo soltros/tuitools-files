@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-use crate::{Browser, Entry, remote};
+use crate::{Browser, Entry, mount, remote};
 use gio::prelude::CancellableExt;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -44,11 +44,13 @@ pub(crate) struct Job {
     rx: Receiver<io::Result<(Location, Vec<Entry>)>>,
     cancel: Arc<AtomicBool>,
     gio_cancel: gio::Cancellable,
+    prompts: Receiver<mount::Prompt>,
 }
 
 impl Job {
     pub fn start(target: Location, action: Action, show_hidden: bool) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let (prompt_tx, prompts) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancellation = Arc::clone(&cancel);
         let worker_target = target.clone();
@@ -66,8 +68,24 @@ impl Job {
                         Browser::read(&resolved, show_hidden, &cancellation)
                             .map(|entries| (Location::Local(resolved), entries))
                     }),
-                    Location::Remote(uri) => remote::list(&uri, show_hidden, &worker_gio_cancel)
-                        .map(|entries| (Location::Remote(uri), entries)),
+                    Location::Remote(uri) => {
+                        let entries = match remote::list(&uri, show_hidden, &worker_gio_cancel) {
+                            Err(error)
+                                if error
+                                    .get_ref()
+                                    .and_then(|error| error.downcast_ref::<gio::glib::Error>())
+                                    .is_some_and(|error| {
+                                        error.matches(gio::IOErrorEnum::NotMounted)
+                                    }) =>
+                            {
+                                mount::connect(&uri, &worker_gio_cancel, &prompt_tx).and_then(
+                                    |()| remote::list(&uri, show_hidden, &worker_gio_cancel),
+                                )
+                            }
+                            result => result,
+                        };
+                        entries.map(|entries| (Location::Remote(uri), entries))
+                    }
                 };
                 let _ = tx.send(result);
             })?;
@@ -78,7 +96,12 @@ impl Job {
             rx,
             cancel,
             gio_cancel,
+            prompts,
         })
+    }
+
+    pub fn prompt(&self) -> Option<mount::Prompt> {
+        self.prompts.try_recv().ok()
     }
 
     pub fn poll(&self) -> Option<io::Result<(Location, Vec<Entry>)>> {

@@ -752,6 +752,13 @@ pub(crate) fn draw(
         }
     }
 
+    if let Some(prompt) = browser.tabs[active].mount_prompt.as_ref()
+        && browser.input.is_none()
+    {
+        draw_mount_prompt(frame, body, prompt);
+        return areas;
+    }
+
     if sidebar_width > 0 {
         let block = panel("", Borders::RIGHT);
         areas.places = block.inner(sidebar);
@@ -938,6 +945,54 @@ pub(crate) fn draw(
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(Line::from(hints)), shortcuts);
     areas
+}
+
+fn draw_mount_prompt(frame: &mut Frame, body: Rect, prompt: &crate::mount::Prompt) {
+    let width = body.width.min(78);
+    let height = body.height.min(12);
+    let outer = Rect::new(
+        body.x + (body.width - width) / 2,
+        body.y + (body.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::bordered()
+        .title(" Connect to share ")
+        .border_style(Style::default().fg(ACCENT));
+    let inner = block.inner(outer);
+    frame.render_widget(block, outer);
+    let [message, field, help] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    frame.render_widget(
+        Paragraph::new(prompt.message.as_str())
+            .wrap(Wrap { trim: true })
+            .scroll((prompt.message_offset, 0)),
+        message,
+    );
+    let text = prompt.line();
+    let text_width = u16::try_from(text.width()).unwrap_or(u16::MAX);
+    let shift = if prompt.is_text() {
+        text_width.saturating_sub(field.width.saturating_sub(1))
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(text)
+            .style(Style::default().fg(ACCENT))
+            .scroll((0, shift)),
+        field,
+    );
+    frame.render_widget(
+        Paragraph::new(prompt.help()).style(Style::default().fg(MUTED)),
+        help,
+    );
+    if prompt.is_text() && !field.is_empty() {
+        frame.set_cursor_position((field.x + (text_width - shift).min(field.width - 1), field.y));
+    }
 }
 
 #[cfg(test)]

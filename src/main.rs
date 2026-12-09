@@ -71,6 +71,7 @@ struct Tab {
     show_hidden: bool,
     search: Option<Search>,
     listing: Option<listing::Job>,
+    mount_prompt: Option<mount::Prompt>,
     trash: bool,
     shell: Option<shell::Shell>,
     shell_visible: bool,
@@ -94,6 +95,7 @@ impl Tab {
             show_hidden,
             search: None,
             listing: None,
+            mount_prompt: None,
             trash: false,
             shell: None,
             shell_visible: false,
@@ -461,6 +463,7 @@ impl Browser {
     ) -> io::Result<()> {
         let tab = &mut self.tabs[self.active];
         tab.listing = Some(listing::Job::start(directory, action, tab.show_hidden)?);
+        tab.mount_prompt = None;
         if let Some(search) = &mut tab.search {
             search.cancel();
         }
@@ -484,12 +487,17 @@ impl Browser {
     fn poll_directories(&mut self) -> bool {
         let mut changed = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(prompt) = tab.listing.as_ref().and_then(listing::Job::prompt) {
+                tab.mount_prompt = Some(prompt);
+                changed = true;
+            }
             let Some(result) = tab.listing.as_ref().and_then(listing::Job::poll) else {
                 continue;
             };
             let Some(job) = tab.listing.take() else {
                 continue;
             };
+            tab.mount_prompt = None;
             changed = true;
             let (directory, entries) = match result {
                 Ok(result) => result,
@@ -946,6 +954,8 @@ impl Browser {
             input
                 .text
                 .extend(text.chars().filter(|ch| !ch.is_control()));
+        } else if let Some(prompt) = &mut self.tabs[self.active].mount_prompt {
+            prompt.paste(text);
         } else if self.shell_focused
             && let Some(shell) = &self.tabs[self.active].shell
         {
@@ -973,6 +983,17 @@ impl Browser {
                     input.text.push(character)
                 }
                 _ => {}
+            }
+            return Ok(false);
+        }
+
+        if let Some(prompt) = &mut self.tabs[self.active].mount_prompt {
+            if key.code == KeyCode::Esc {
+                self.tabs[self.active].mount_prompt = None;
+                self.tabs[self.active].listing = None;
+                self.status = Some("Connection cancelled".into());
+            } else if prompt.handle(key) {
+                self.tabs[self.active].mount_prompt = None;
             }
             return Ok(false);
         }
@@ -1151,7 +1172,7 @@ impl Browser {
     }
 
     fn mouse(&mut self, mouse: MouseEvent, areas: Areas) -> io::Result<()> {
-        if self.input.is_some() {
+        if self.input.is_some() || self.tabs[self.active].mount_prompt.is_some() {
             return Ok(());
         }
 
@@ -1312,6 +1333,7 @@ impl Browser {
 
 mod icon_font;
 mod listing;
+mod mount;
 mod remote;
 mod remote_transfer;
 mod search;
