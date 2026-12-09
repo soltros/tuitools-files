@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, stdout},
     path::{Path, PathBuf},
@@ -27,9 +27,16 @@ struct Entry {
     name: OsString,
     directory: bool,
     metadata: Option<fs::Metadata>,
+    trashed: Option<trash::Item>,
 }
 
 impl Entry {
+    fn identity(&self) -> &OsStr {
+        self.trashed
+            .as_ref()
+            .map_or(self.name.as_os_str(), |item| OsStr::new(&item.uri))
+    }
+
     fn from_path(name: OsString, path: &Path) -> Self {
         let metadata = fs::symlink_metadata(path).ok();
         let directory = metadata
@@ -39,6 +46,7 @@ impl Entry {
             name,
             directory,
             metadata,
+            trashed: None,
         }
     }
 }
@@ -57,6 +65,7 @@ struct Tab {
     show_hidden: bool,
     search: Option<Search>,
     listing: Option<listing::Job>,
+    trash: bool,
 }
 
 impl Tab {
@@ -76,6 +85,7 @@ impl Tab {
             show_hidden,
             search: None,
             listing: None,
+            trash: false,
         }
     }
 
@@ -111,6 +121,9 @@ impl Tab {
     }
 
     fn title(&self) -> String {
+        if self.trash {
+            return "Trash".into();
+        }
         self.directory
             .file_name()
             .unwrap_or(self.directory.as_os_str())
@@ -211,10 +224,55 @@ impl Browser {
 
     fn new_tab(&mut self) -> io::Result<()> {
         let tab = &self.tabs[self.active];
+        if tab.trash {
+            return self.new_trash_tab();
+        }
         let directory = tab.listing.as_ref().map_or(&tab.directory, |job| &job.path);
         self.tabs
             .push(Self::directory_tab(directory.clone(), tab.show_hidden)?);
         self.switch_tab(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    fn open_trash(&mut self) -> io::Result<()> {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.trash) {
+            self.switch_tab(index);
+            return self.refresh_listing(false);
+        }
+        self.new_trash_tab()
+    }
+
+    fn new_trash_tab(&mut self) -> io::Result<()> {
+        let directory = self.tabs[self.active].directory.clone();
+        let mut tab = Tab::new(directory.clone(), Vec::new(), true);
+        tab.trash = true;
+        tab.listing = Some(listing::Job::start(
+            directory,
+            listing::Action::Trash,
+            true,
+        )?);
+        self.tabs.push(tab);
+        self.switch_tab(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    fn restore_selection(&mut self) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        if !tab.trash || self.transfer.is_some() || tab.listing.is_some() {
+            return Ok(());
+        }
+        let paths: Vec<_> = tab
+            .selected
+            .iter()
+            .filter_map(|&index| tab.entries[index].trashed.as_ref())
+            .map(|item| PathBuf::from(&item.uri))
+            .collect();
+        if paths.is_empty() {
+            self.status = Some("Select at least one item to restore".into());
+        } else {
+            self.transfer = Some(Transfer::restore(paths)?);
+            self.status = None;
+        }
         Ok(())
     }
 
@@ -285,11 +343,20 @@ impl Browser {
     }
 
     fn refresh_tab(tab: &mut Tab, show_hidden: bool) -> io::Result<()> {
-        if tab
-            .listing
-            .as_ref()
-            .is_some_and(|job| !matches!(job.action, listing::Action::Refresh(_)))
-        {
+        if tab.listing.as_ref().is_some_and(|job| {
+            !matches!(
+                job.action,
+                listing::Action::Refresh(_) | listing::Action::Trash
+            )
+        }) {
+            return Ok(());
+        }
+        if tab.trash {
+            tab.listing = Some(listing::Job::start(
+                tab.directory.clone(),
+                listing::Action::Trash,
+                true,
+            )?);
             return Ok(());
         }
         if let Some(search) = &tab.search {
@@ -317,9 +384,9 @@ impl Browser {
         let lookup: HashMap<_, _> = entries
             .iter()
             .enumerate()
-            .map(|(index, entry)| (&entry.name, index))
+            .map(|(index, entry)| (entry.identity(), index))
             .collect();
-        let remap = |index: usize| lookup.get(&tab.entries[index].name).copied();
+        let remap = |index: usize| lookup.get(tab.entries[index].identity()).copied();
         let cursor = tab
             .cursor
             .selected()
@@ -357,7 +424,9 @@ impl Browser {
     }
 
     fn navigate(&mut self, directory: PathBuf) -> io::Result<()> {
-        if directory == self.tabs[self.active].directory && self.tabs[self.active].listing.is_none()
+        if !self.tabs[self.active].trash
+            && directory == self.tabs[self.active].directory
+            && self.tabs[self.active].listing.is_none()
         {
             self.exit_search()?;
             return Ok(());
@@ -386,12 +455,14 @@ impl Browser {
                 }
             };
             match &job.action {
+                listing::Action::Trash => Self::apply_refresh(tab, entries, true, None),
                 listing::Action::Refresh(preferred) => {
                     tab.directory = directory;
                     Self::apply_refresh(tab, entries, job.show_hidden, preferred.as_ref());
                 }
                 _ => {
                     tab.search = None;
+                    let from_trash = std::mem::take(&mut tab.trash);
                     let previous = std::mem::replace(&mut tab.directory, directory);
                     let preferred = previous
                         .strip_prefix(&tab.directory)
@@ -400,7 +471,7 @@ impl Browser {
                         .map(|component| component.as_os_str().to_os_string());
                     Self::set_listing(tab, entries, preferred.as_ref());
                     match job.action {
-                        listing::Action::Navigate if previous != tab.directory => {
+                        listing::Action::Navigate if !from_trash && previous != tab.directory => {
                             tab.back.push(previous);
                             tab.forward.clear();
                         }
@@ -481,6 +552,9 @@ impl Browser {
     }
 
     fn history(&mut self, backwards: bool) -> io::Result<()> {
+        if backwards && self.tabs[self.active].trash {
+            return self.navigate(self.tabs[self.active].directory.clone());
+        }
         if backwards && self.exit_search()? {
             return Ok(());
         }
@@ -501,6 +575,9 @@ impl Browser {
     }
 
     fn parent(&mut self) -> io::Result<()> {
+        if self.tabs[self.active].trash {
+            return self.navigate(self.tabs[self.active].directory.clone());
+        }
         if let Some(parent) = self.tabs[self.active].directory.parent() {
             self.navigate(parent.to_path_buf())?;
         }
@@ -508,6 +585,10 @@ impl Browser {
     }
 
     fn open(&mut self) -> io::Result<()> {
+        if self.tabs[self.active].trash {
+            self.status = Some("Press R to restore the selection to its original location".into());
+            return Ok(());
+        }
         if let Some(entry) = self.tabs[self.active]
             .cursor
             .selected()
@@ -595,6 +676,9 @@ impl Browser {
     fn apply_input(&mut self, input: &Input) -> io::Result<()> {
         let tab = &self.tabs[self.active];
         if matches!(input.action, InputAction::Location) {
+            if input.text == "trash:///" {
+                return self.open_trash();
+            }
             let path = tab.directory.join(&input.text);
             return self.navigate(path);
         }
@@ -758,6 +842,24 @@ impl Browser {
         {
             return Ok(false);
         }
+        if self.tabs[self.active].trash {
+            match (key.code, key.modifiers) {
+                (KeyCode::Char('r'), KeyModifiers::NONE) => {
+                    self.restore_selection()?;
+                    return Ok(false);
+                }
+                (KeyCode::F(2) | KeyCode::F(7) | KeyCode::Delete, _)
+                | (KeyCode::Char('c' | 'x' | 'v' | 'f' | 'h'), KeyModifiers::CONTROL) => {
+                    return Ok(false);
+                }
+                (KeyCode::Char('n' | 'N'), modifiers)
+                    if modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
         self.last_click = None;
         match (key.code, key.modifiers) {
             (KeyCode::Esc, KeyModifiers::NONE) if self.transfer.is_some() => {
@@ -900,6 +1002,9 @@ impl Browser {
                     self.switch_tab(index);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left) if areas.restore_button.contains(point) => {
+                self.restore_selection()?;
+            }
             MouseEventKind::Down(MouseButton::Left)
                 if areas.search_button.contains(point)
                     && self.tabs[self.active].listing.is_none() =>
@@ -936,7 +1041,9 @@ impl Browser {
 
             MouseEventKind::Down(MouseButton::Left) if areas.places.contains(point) => {
                 let row = usize::from(point.y - areas.places.y);
-                if let Some(index) = view::place_index(row, self.places.len()) {
+                if row == self.places.len() {
+                    self.open_trash()?;
+                } else if let Some(index) = view::place_index(row, self.places.len()) {
                     self.navigate(self.places[index].1.clone())?;
                 }
             }
@@ -963,7 +1070,7 @@ impl Browser {
                             && previous == index
                             && time.elapsed() <= Duration::from_millis(450)
                     });
-                    if mouse.modifiers.is_empty() {
+                    if mouse.modifiers.is_empty() && !self.tabs[self.active].trash {
                         if double_click || !self.tabs[self.active].entries[index].directory {
                             self.open()?;
                         } else {
@@ -1006,6 +1113,7 @@ mod listing;
 mod search;
 mod sixel;
 mod transfer;
+mod trash;
 use search::Search;
 mod view;
 use transfer::{Clipboard, Mode, Transfer};
@@ -1180,6 +1288,7 @@ mod tests {
                 name: index.to_string().into(),
                 directory: false,
                 metadata: None,
+                trashed: None,
             })
             .collect();
         Tab::new(PathBuf::from("/"), entries, false)

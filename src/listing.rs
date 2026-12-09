@@ -16,6 +16,7 @@ pub(crate) enum Action {
     Back,
     Forward,
     LeaveSearch,
+    Trash,
     Refresh(Option<std::ffi::OsString>),
 }
 
@@ -33,13 +34,18 @@ impl Job {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancellation = Arc::clone(&cancel);
         let target = path.clone();
+        let is_trash = matches!(action, Action::Trash);
         thread::Builder::new()
             .name("directory-listing".into())
             .spawn(move || {
-                let result = target.canonicalize().and_then(|resolved| {
-                    Browser::read(&resolved, show_hidden, &cancellation)
-                        .map(|entries| (resolved, entries))
-                });
+                let result = if is_trash {
+                    crate::trash::list(&cancellation).map(|entries| (target, entries))
+                } else {
+                    target.canonicalize().and_then(|resolved| {
+                        Browser::read(&resolved, show_hidden, &cancellation)
+                            .map(|entries| (resolved, entries))
+                    })
+                };
                 let _ = tx.send(result);
             })?;
         Ok(Self {

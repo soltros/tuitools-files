@@ -15,6 +15,7 @@ pub(crate) enum Mode {
     Copy,
     Move,
     Trash,
+    Restore,
 }
 
 impl Mode {
@@ -23,6 +24,7 @@ impl Mode {
             Self::Copy => "Copy",
             Self::Move => "Move",
             Self::Trash => "Trash",
+            Self::Restore => "Restore",
         }
     }
 }
@@ -58,6 +60,16 @@ impl Transfer {
     pub(crate) fn trash(paths: Vec<PathBuf>) -> io::Result<Self> {
         Self::start(Mode::Trash, paths, |source| {
             check_output(Command::new("gio").args(["trash", "--"]).arg(source))
+        })
+    }
+
+    pub(crate) fn restore(paths: Vec<PathBuf>) -> io::Result<Self> {
+        Self::start(Mode::Restore, paths, |source| {
+            check_output(
+                Command::new("gio")
+                    .args(["trash", "--restore", "--"])
+                    .arg(source),
+            )
         })
     }
 
@@ -123,7 +135,7 @@ impl Transfer {
             match self.updates.try_recv() {
                 Ok(Update::Item(source, Ok(()))) => {
                     self.succeeded += 1;
-                    if self.mode != Mode::Copy
+                    if matches!(self.mode, Mode::Move | Mode::Trash)
                         && let Some(clipboard) = clipboard
                     {
                         clipboard.paths.retain(|path| path != &source);

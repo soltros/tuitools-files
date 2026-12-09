@@ -47,6 +47,7 @@ pub(crate) struct Areas {
     pub navigation: [Rect; 4],
     pub split_button: Rect,
     pub search_button: Rect,
+    pub restore_button: Rect,
     pub view_button: Rect,
     pub info_button: Rect,
     pub tabs: Rect,
@@ -67,6 +68,9 @@ fn display_name(entry: &Entry) -> String {
 }
 
 fn display_path(tab: &Tab) -> String {
+    if tab.trash {
+        return "Trash".into();
+    }
     tab.directory
         .to_string_lossy()
         .replace(char::is_control, "�")
@@ -279,6 +283,7 @@ fn draw_pane(
         (true, _) => " Loading folder…",
         (_, Some(search)) if search.running() => " Searching subfolders…",
         (_, Some(_)) => " No matching files or folders",
+        (_, None) if tab.trash => " Trash is empty",
         (_, None) => " Empty folder",
     };
     if tab.icons {
@@ -487,6 +492,18 @@ fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
             "File"
         };
         lines.push(Line::styled(kind, Style::default().fg(ACCENT)));
+        if let Some(original) = entry
+            .trashed
+            .as_ref()
+            .and_then(|item| item.original.as_ref())
+        {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                "Original location",
+                Style::default().fg(ACCENT),
+            ));
+            lines.push(Line::from(original.replace(char::is_control, "�")));
+        }
         if let Some(metadata) = &entry.metadata {
             lines.push(Line::default());
             if !entry.directory {
@@ -522,7 +539,7 @@ fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
 pub(crate) fn place_index(row: usize, count: usize) -> Option<usize> {
     if row > 0 && row < count {
         Some(row - 1)
-    } else if row == count + 1 {
+    } else if row == count + 2 {
         Some(count - 1)
     } else {
         None
@@ -598,7 +615,17 @@ pub(crate) fn draw(
             None => display_path(tab),
         };
         let mut location = location;
-        if location.width >= 10 {
+        if tab.trash && location.width >= 16 {
+            areas.restore_button =
+                Rect::new(location.right() - 12, location.y, 12, location.height);
+            location.width -= 12;
+            frame.render_widget(
+                Paragraph::new(" \u{f0e2} Restore")
+                    .style(Style::default().fg(ACCENT))
+                    .centered(),
+                areas.restore_button,
+            );
+        } else if !tab.trash && location.width >= 10 {
             areas.search_button = Rect::new(location.right() - 4, location.y, 4, location.height);
             location.width -= 4;
             frame.render_widget(
@@ -642,7 +669,7 @@ pub(crate) fn draw(
             );
             let tab = &browser.tabs[active];
             for (index, (label, enabled)) in [
-                ("\u{f060}", !tab.back.is_empty()),
+                ("\u{f060}", tab.trash || !tab.back.is_empty()),
                 ("\u{f061}", !tab.forward.is_empty()),
                 ("\u{f062}", tab.directory.parent().is_some()),
                 ("", true),
@@ -710,9 +737,15 @@ pub(crate) fn draw(
         let mut items = vec![ListItem::new(" Places").style(heading)];
         for place in &browser.places {
             if place.0 == "File System" {
+                let trash_style = if browser.tabs[active].trash {
+                    Style::default().fg(TEXT).bg(SELECTED)
+                } else {
+                    Style::default()
+                };
+                items.push(ListItem::new("  \u{f1f8} Trash").style(trash_style));
                 items.push(ListItem::new(" Devices").style(heading));
             }
-            let current = best == Some(place);
+            let current = !browser.tabs[active].trash && best == Some(place);
             let marker = if current { '▸' } else { ' ' };
             let style = if current {
                 Style::default().fg(TEXT).bg(SELECTED)
@@ -777,8 +810,18 @@ pub(crate) fn draw(
         tab.selected.len()
     );
     let summary = if let Some(job) = &tab.listing {
-        let path = job.path.to_string_lossy().replace(char::is_control, "�");
+        let path = if tab.trash && matches!(job.action, crate::listing::Action::Trash) {
+            "Trash".to_owned()
+        } else {
+            job.path.to_string_lossy().replace(char::is_control, "�")
+        };
         format!(" Loading {path}  │  Esc to cancel")
+    } else if tab.trash {
+        format!(
+            " {} in Trash  │  {} selected  │  R Restore",
+            tab.entries.len(),
+            tab.selected.len()
+        )
     } else if let Some(search) = &tab.search {
         if search.running() {
             format!(
