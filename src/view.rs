@@ -8,6 +8,7 @@ use std::{
 
 use ratatui::{
     Frame,
+    backend::IntoCrossterm,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -16,7 +17,7 @@ use ratatui::{
 use time::OffsetDateTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{Browser, Entry, Tab};
+use crate::{Browser, Entry, Tab, scaled_icons::Icon};
 
 pub(crate) const TAB_WIDTH: u16 = 20;
 const BACKGROUND: Color = Color::Rgb(52, 61, 84);
@@ -179,7 +180,13 @@ pub(crate) fn tile_rows(area: Rect) -> usize {
     (usize::from(area.height) / TILE_HEIGHT).max(1)
 }
 
-fn draw_tiles(frame: &mut Frame, rows: Rect, tab: &mut Tab, active: bool) {
+fn draw_tiles(
+    frame: &mut Frame,
+    rows: Rect,
+    tab: &mut Tab,
+    active: bool,
+    mut overlay: Option<&mut Vec<Icon>>,
+) {
     let columns = tile_columns(rows);
     tab.tile_columns = columns;
     let visible_rows = tile_rows(rows);
@@ -208,17 +215,32 @@ fn draw_tiles(frame: &mut Frame, rows: Rect, tab: &mut Tab, active: bool) {
         let (glyph, color) = icon(entry);
         let focused = tab.cursor.selected() == Some(index) && active;
         let selected = tab.selected.contains(&index);
-        let style = Style::default().fg(TEXT).bg(if selected || focused {
+        let background = if selected || focused {
             SELECTED
         } else {
             BACKGROUND
-        });
-        let icon_style = Style::default().fg(if color == Color::Reset { MUTED } else { color });
+        };
+        let style = Style::default().fg(TEXT).bg(background);
+        let color = if color == Color::Reset { MUTED } else { color };
         let mut lines = Vec::new();
-        if area.height >= 3 {
-            lines.push(Line::default());
+        if let Some(icons) = overlay
+            .as_deref_mut()
+            .filter(|_| area.width >= 2 && area.height >= 3)
+        {
+            icons.push(Icon {
+                x: area.x + (area.width - 2) / 2,
+                y: area.y,
+                glyph,
+                foreground: color.into_crossterm(),
+                background: background.into_crossterm(),
+            });
+            lines.extend([Line::default(), Line::default()]);
+        } else {
+            if area.height >= 3 {
+                lines.push(Line::default());
+            }
+            lines.push(Line::styled(glyph, Style::default().fg(color)));
         }
-        lines.push(Line::styled(glyph, icon_style));
         let name = display_name(entry);
         let width = usize::from(area.width.saturating_sub(1));
         let label = if name.width() > width && width > 0 {
@@ -238,6 +260,7 @@ fn draw_pane(
     index: usize,
     active: bool,
     split: bool,
+    overlay: Option<&mut Vec<Icon>>,
 ) -> Pane {
     let block = if split {
         let title = Line::styled(
@@ -259,7 +282,7 @@ fn draw_pane(
         if tab.entries.is_empty() {
             frame.render_widget(Paragraph::new(empty), inner);
         } else if !inner.is_empty() {
-            draw_tiles(frame, inner, tab, active);
+            draw_tiles(frame, inner, tab, active, overlay);
         }
         return Pane {
             outer,
@@ -453,7 +476,11 @@ pub(crate) fn place_index(row: usize, count: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
+pub(crate) fn draw(
+    frame: &mut Frame,
+    browser: &mut Browser,
+    mut overlay: Option<&mut Vec<Icon>>,
+) -> Areas {
     frame.render_widget(
         Block::new().style(Style::default().fg(TEXT).bg(BACKGROUND)),
         frame.area(),
@@ -671,6 +698,7 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
                 index,
                 index == active,
                 true,
+                overlay.as_deref_mut(),
             ));
         }
     } else {
@@ -681,6 +709,7 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             active,
             true,
             false,
+            overlay,
         ));
     }
 
@@ -762,27 +791,27 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(170, 24)).unwrap();
         let mut areas = Areas::default();
         terminal
-            .draw(|frame| areas = draw(frame, &mut browser))
+            .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
         assert!(areas.panes[0].is_some());
         assert!(areas.panes[1].is_none());
 
         browser.toggle_split().unwrap();
         terminal
-            .draw(|frame| areas = draw(frame, &mut browser))
+            .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
         assert_eq!(areas.panes[0].unwrap().tab, 0);
         assert_eq!(areas.panes[1].unwrap().tab, 1);
         browser.switch_tab(1);
         terminal
-            .draw(|frame| areas = draw(frame, &mut browser))
+            .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
         assert_eq!(areas.panes[0].unwrap().tab, 0);
         assert_eq!(areas.panes[1].unwrap().tab, 1);
 
         browser.toggle_split().unwrap();
         terminal
-            .draw(|frame| areas = draw(frame, &mut browser))
+            .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
         assert_eq!(areas.panes[0].unwrap().tab, 1);
         assert!(areas.panes[1].is_none());
@@ -795,14 +824,14 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         let mut areas = Areas::default();
         terminal
-            .draw(|frame| areas = draw(frame, &mut browser))
+            .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
         let tiles = areas.panes[0].unwrap().rows;
         assert!(browser.tabs[0].icons);
 
         browser.tabs[0].icons = false;
         terminal
-            .draw(|frame| areas = draw(frame, &mut browser))
+            .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
         let details = areas.panes[0].unwrap().rows;
         assert_eq!(details.y - tiles.y, 2);
@@ -810,7 +839,7 @@ mod tests {
 
         browser.show_info = true;
         terminal
-            .draw(|frame| areas = draw(frame, &mut browser))
+            .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
         assert!(areas.panes[0].unwrap().rows.width < tiles.width);
     }

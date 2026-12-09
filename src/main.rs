@@ -15,6 +15,7 @@ use crossterm::{
         KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
+    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
 use ratatui::{
     DefaultTerminal,
@@ -883,6 +884,7 @@ impl Browser {
     }
 }
 
+mod scaled_icons;
 mod search;
 mod transfer;
 use search::Search;
@@ -891,12 +893,31 @@ use transfer::{Clipboard, Mode, Transfer};
 use view::{Areas, TAB_WIDTH, draw, visible_tabs};
 
 fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
+    let large_icons = scaled_icons::supported();
+    let mut icons = Vec::new();
     loop {
         browser.poll_launches();
         browser.poll_transfer();
         browser.poll_searches();
         let mut areas = Areas::default();
-        terminal.draw(|frame| areas = draw(frame, browser))?;
+        if large_icons {
+            execute!(stdout(), BeginSynchronizedUpdate)?;
+        }
+        let rendered = (|| {
+            scaled_icons::erase(&icons)?;
+            icons.clear();
+            terminal.draw(|frame| {
+                let overlay = large_icons.then_some(&mut icons);
+                areas = draw(frame, browser, overlay);
+            })?;
+            scaled_icons::paint(&icons)
+        })();
+        if large_icons {
+            let end = execute!(stdout(), EndSynchronizedUpdate);
+            rendered.and(end)?;
+        } else {
+            rendered?;
+        }
         if !event::poll(Duration::from_millis(250))? {
             continue;
         }
