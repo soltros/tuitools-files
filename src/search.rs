@@ -7,6 +7,7 @@ use std::{
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use crate::Entry;
@@ -17,7 +18,7 @@ pub(crate) struct Search {
 }
 
 struct Job {
-    results: Receiver<io::Result<Results>>,
+    results: Receiver<Update>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -27,21 +28,24 @@ impl Drop for Job {
     }
 }
 
-pub(crate) struct Results {
-    pub entries: Vec<Entry>,
-    pub skipped: usize,
+pub(crate) enum Update {
+    Matches(Vec<Entry>),
+    Finished(io::Result<usize>),
 }
 
 impl Search {
     pub(crate) fn start(root: PathBuf, query: String, show_hidden: bool) -> io::Result<Self> {
-        let (sender, results) = mpsc::channel();
+        let (sender, results) = mpsc::sync_channel(4);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let needle = query.to_lowercase();
         thread::Builder::new()
             .name("file-search".into())
             .spawn(move || {
-                let _ = sender.send(find(&root, &needle, show_hidden, &worker_cancel));
+                let result = find(&root, &needle, show_hidden, &worker_cancel, |entries| {
+                    sender.send(Update::Matches(entries)).is_ok()
+                });
+                let _ = sender.send(Update::Finished(result));
             })?;
         Ok(Self {
             query,
@@ -53,24 +57,45 @@ impl Search {
         self.job.is_some()
     }
 
-    pub(crate) fn poll(&mut self) -> Option<io::Result<Results>> {
+    pub(crate) fn poll(&mut self) -> Option<Update> {
         let result = match self.job.as_ref()?.results.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("Search ended unexpectedly")),
+            Err(TryRecvError::Disconnected) => {
+                Update::Finished(Err(io::Error::other("Search ended unexpectedly")))
+            }
         };
-        self.job = None;
+        if matches!(result, Update::Finished(_)) {
+            self.job = None;
+        }
         Some(result)
     }
 }
 
-fn find(root: &Path, needle: &str, show_hidden: bool, cancel: &AtomicBool) -> io::Result<Results> {
+fn find(
+    root: &Path,
+    needle: &str,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    mut send: impl FnMut(Vec<Entry>) -> bool,
+) -> io::Result<usize> {
     let mut entries = Vec::new();
+    let mut first = true;
+    let mut last_batch = Instant::now();
     let mut directories = vec![fs::read_dir(root)?];
     let mut skipped = 0;
     while let Some(directory) = directories.last_mut() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if !entries.is_empty()
+            && (first || entries.len() >= 128 || last_batch.elapsed() >= Duration::from_millis(75))
+        {
+            if !send(std::mem::take(&mut entries)) {
+                return Ok(skipped);
+            }
+            first = false;
+            last_batch = Instant::now();
         }
         let item = match directory.next() {
             Some(Ok(item)) => item,
@@ -101,8 +126,10 @@ fn find(root: &Path, needle: &str, show_hidden: bool, cancel: &AtomicBool) -> io
             Err(_) => skipped += 1,
         }
     }
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(Results { entries, skipped })
+    if !entries.is_empty() && !cancel.load(Ordering::Relaxed) {
+        send(entries);
+    }
+    Ok(skipped)
 }
 
 #[cfg(test)]
@@ -122,10 +149,19 @@ mod tests {
         symlink(root.path(), visible.join("loop")).unwrap();
 
         let cancel = AtomicBool::new(false);
-        let result = find(root.path(), "report", false, &cancel).unwrap();
-        assert_eq!(result.entries.len(), 1);
-        assert_eq!(result.entries[0].name, "visible/Some Report.txt");
-        let all = find(root.path(), "report", true, &cancel).unwrap();
-        assert_eq!(all.entries.len(), 2);
+        let mut matches = Vec::new();
+        find(root.path(), "report", false, &cancel, |entries| {
+            matches.extend(entries);
+            true
+        })
+        .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "visible/Some Report.txt");
+        find(root.path(), "report", true, &cancel, |entries| {
+            matches.extend(entries);
+            true
+        })
+        .unwrap();
+        assert_eq!(matches.len(), 3);
     }
 }

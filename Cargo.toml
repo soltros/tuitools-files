@@ -11,3 +11,4 @@ unicode-width = "0.2"
 time = "0.3"
 libc = "0.2"
 tempfile = "3.27"
+fontdue = { version = "0.9.5", default-features = false, features = ["std"] }

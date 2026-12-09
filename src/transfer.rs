@@ -100,6 +100,10 @@ impl Transfer {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn processed(&self) -> usize {
+        self.succeeded + self.failed
+    }
+
     pub(crate) fn progress(&self) -> String {
         let state = if self.cancel.load(Ordering::Relaxed) {
             " · Stopping after current item"
@@ -109,7 +113,7 @@ impl Transfer {
         format!(
             "{} · {}/{} processed{state}",
             self.mode.verb(),
-            self.succeeded + self.failed,
+            self.processed(),
             self.total
         )
     }

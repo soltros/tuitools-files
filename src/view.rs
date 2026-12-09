@@ -8,7 +8,6 @@ use std::{
 
 use ratatui::{
     Frame,
-    backend::IntoCrossterm,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -17,7 +16,10 @@ use ratatui::{
 use time::OffsetDateTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{Browser, Entry, Tab, scaled_icons::Icon};
+use crate::{
+    Browser, Entry, Tab,
+    icon_font::{self, IconFont},
+};
 
 pub(crate) const TAB_WIDTH: u16 = 20;
 const BACKGROUND: Color = Color::Rgb(52, 61, 84);
@@ -167,7 +169,7 @@ fn icon(entry: &Entry) -> (&'static str, Color) {
     }
 }
 
-pub(crate) const TILE_HEIGHT: usize = 5;
+pub(crate) const TILE_HEIGHT: usize = icon_font::ROWS + 2;
 fn tile_columns(area: Rect) -> usize {
     (usize::from(area.width) / 18).max(1)
 }
@@ -185,7 +187,7 @@ fn draw_tiles(
     rows: Rect,
     tab: &mut Tab,
     active: bool,
-    mut overlay: Option<&mut Vec<Icon>>,
+    mut font: Option<&mut IconFont>,
 ) {
     let columns = tile_columns(rows);
     tab.tile_columns = columns;
@@ -222,25 +224,25 @@ fn draw_tiles(
         };
         let style = Style::default().fg(TEXT).bg(background);
         let color = if color == Color::Reset { MUTED } else { color };
-        let mut lines = Vec::new();
-        if let Some(icons) = overlay
+        let mut lines = font
             .as_deref_mut()
-            .filter(|_| area.width >= 2 && area.height >= 3)
-        {
-            icons.push(Icon {
-                x: area.x + (area.width - 2) / 2,
-                y: area.y,
-                glyph,
-                foreground: color.into_crossterm(),
-                background: background.into_crossterm(),
+            .filter(|_| area.width >= 8 && usize::from(area.height) > icon_font::ROWS)
+            .and_then(|font| {
+                let glyph = glyph.chars().next()?;
+                if font.image(glyph, color, background, area) {
+                    Some(vec![Line::default(); icon_font::ROWS])
+                } else {
+                    font.lines(glyph, color, background)
+                }
+            })
+            .unwrap_or_else(|| {
+                let mut lines = Vec::new();
+                if area.height >= 3 {
+                    lines.push(Line::default());
+                }
+                lines.push(Line::styled(glyph, Style::default().fg(color)));
+                lines
             });
-            lines.extend([Line::default(), Line::default()]);
-        } else {
-            if area.height >= 3 {
-                lines.push(Line::default());
-            }
-            lines.push(Line::styled(glyph, Style::default().fg(color)));
-        }
         let name = display_name(entry);
         let width = usize::from(area.width.saturating_sub(1));
         let label = if name.width() > width && width > 0 {
@@ -260,7 +262,7 @@ fn draw_pane(
     index: usize,
     active: bool,
     split: bool,
-    overlay: Option<&mut Vec<Icon>>,
+    font: Option<&mut IconFont>,
 ) -> Pane {
     let block = if split {
         let title = Line::styled(
@@ -282,7 +284,7 @@ fn draw_pane(
         if tab.entries.is_empty() {
             frame.render_widget(Paragraph::new(empty), inner);
         } else if !inner.is_empty() {
-            draw_tiles(frame, inner, tab, active, overlay);
+            draw_tiles(frame, inner, tab, active, font);
         }
         return Pane {
             outer,
@@ -320,37 +322,53 @@ fn draw_pane(
     if tab.entries.is_empty() {
         frame.render_widget(Paragraph::new(empty), rows);
     } else {
-        let items = tab.entries.iter().enumerate().map(|(index, entry)| {
-            let marker = if tab.selected.contains(&index) {
-                '▸'
-            } else {
-                ' '
-            };
-            let suffix = if entry.directory { "/" } else { "" };
-            let (glyph, color) = icon(entry);
-            let label = format!("{marker} {glyph} {}{suffix}", display_name(entry));
-            let date = entry.metadata.as_ref().map_or_else(|| "—".into(), modified);
-            let mode = entry
-                .metadata
-                .as_ref()
-                .map_or_else(|| "—".into(), permissions);
-            ListItem::new(columns(&label, &size(entry), &date, &mode))
-                .style(Style::default().fg(color))
-        });
-        let highlight = if active {
-            Style::default()
-                .bg(ACCENT)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::UNDERLINED)
-        };
-        frame.render_stateful_widget(
-            List::new(items).highlight_style(highlight),
-            rows,
-            &mut tab.cursor,
-        );
+        let cursor = tab.cursor.selected();
+        let height = usize::from(rows.height);
+        let mut offset = tab
+            .cursor
+            .offset()
+            .min(tab.entries.len().saturating_sub(height));
+        if let Some(cursor) = cursor {
+            offset = offset.clamp(cursor.saturating_sub(height.saturating_sub(1)), cursor);
+        }
+        *tab.cursor.offset_mut() = offset;
+        let items = tab
+            .entries
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(height)
+            .map(|(index, entry)| {
+                let marker = if tab.selected.contains(&index) {
+                    '▸'
+                } else {
+                    ' '
+                };
+                let suffix = if entry.directory { "/" } else { "" };
+                let (glyph, color) = icon(entry);
+                let label = format!("{marker} {glyph} {}{suffix}", display_name(entry));
+                let date = entry.metadata.as_ref().map_or_else(|| "—".into(), modified);
+                let mode = entry
+                    .metadata
+                    .as_ref()
+                    .map_or_else(|| "—".into(), permissions);
+                let style = if cursor == Some(index) && active {
+                    Style::default()
+                        .bg(ACCENT)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD)
+                } else if cursor == Some(index) {
+                    Style::default()
+                        .fg(color)
+                        .add_modifier(Modifier::UNDERLINED)
+                } else {
+                    Style::default().fg(color)
+                };
+                ListItem::new(columns(&label, &size(entry), &date, &mode)).style(style)
+            });
+        frame.render_widget(List::new(items), rows);
     }
+
     Pane {
         outer,
         rows,
@@ -358,13 +376,35 @@ fn draw_pane(
     }
 }
 
+type PreviewKey = (PathBuf, Option<SystemTime>, u64);
+
 #[derive(Default)]
 pub(crate) struct Preview {
-    key: Option<(PathBuf, Option<SystemTime>, u64)>,
+    key: Option<PreviewKey>,
     text: Option<String>,
+    pending: Option<(PreviewKey, std::sync::mpsc::Receiver<Option<String>>)>,
 }
 
 impl Preview {
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn poll(&mut self) -> bool {
+        let Some((key, receiver)) = &self.pending else {
+            return false;
+        };
+        let text = match receiver.try_recv() {
+            Ok(text) => text,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.key = Some(key.clone());
+        self.text = text;
+        self.pending = None;
+        true
+    }
+
     fn text(&mut self, tab: &Tab, entry: &Entry) -> Option<&str> {
         let metadata = entry
             .metadata
@@ -375,11 +415,23 @@ impl Preview {
             metadata.modified().ok(),
             metadata.len(),
         );
-        if self.key.as_ref() != Some(&key) {
-            self.text = read_preview(&key.0);
-            self.key = Some(key);
+        if self.key.as_ref() == Some(&key) {
+            return self.text.as_deref();
         }
-        self.text.as_deref()
+        if self.pending.is_none() {
+            let path = key.0.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .name("text-preview".into())
+                .spawn(move || {
+                    let _ = sender.send(read_preview(&path));
+                })
+                .is_ok()
+            {
+                self.pending = Some((key, receiver));
+            }
+        }
+        None
     }
 }
 
@@ -479,7 +531,7 @@ pub(crate) fn place_index(row: usize, count: usize) -> Option<usize> {
 pub(crate) fn draw(
     frame: &mut Frame,
     browser: &mut Browser,
-    mut overlay: Option<&mut Vec<Icon>>,
+    mut font: Option<&mut IconFont>,
 ) -> Areas {
     frame.render_widget(
         Block::new().style(Style::default().fg(TEXT).bg(BACKGROUND)),
@@ -698,7 +750,7 @@ pub(crate) fn draw(
                 index,
                 index == active,
                 true,
-                overlay.as_deref_mut(),
+                font.as_deref_mut(),
             ));
         }
     } else {
@@ -709,7 +761,7 @@ pub(crate) fn draw(
             active,
             true,
             false,
-            overlay,
+            font,
         ));
     }
 
@@ -717,7 +769,7 @@ pub(crate) fn draw(
     if info_width > 0 {
         draw_info(frame, info, tab, &mut browser.preview);
     }
-    let folders = tab.entries.iter().filter(|entry| entry.directory).count();
+    let folders = tab.entries.partition_point(|entry| entry.directory);
     let summary = format!(
         " {folders} folders  │  {} files  │  {} selected",
         tab.entries.len() - folders,

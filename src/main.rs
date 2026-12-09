@@ -15,7 +15,6 @@ use crossterm::{
         KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
-    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
 use ratatui::{
     DefaultTerminal,
@@ -362,28 +361,35 @@ impl Browser {
         Ok(true)
     }
 
-    fn poll_searches(&mut self) {
+    fn poll_searches(&mut self) -> bool {
+        let mut changed = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let Some(result) = tab.search.as_mut().and_then(Search::poll) else {
-                continue;
-            };
-            match result {
-                Ok(result) => {
-                    Self::set_listing(tab, result.entries, None);
-                    if index == self.active && result.skipped > 0 {
+            for _ in 0..4 {
+                let Some(update) = tab.search.as_mut().and_then(Search::poll) else {
+                    break;
+                };
+                changed = true;
+                match update {
+                    search::Update::Matches(entries) if tab.entries.is_empty() => {
+                        Self::set_listing(tab, entries, None);
+                    }
+                    search::Update::Matches(entries) => tab.entries.extend(entries),
+                    search::Update::Finished(Ok(skipped))
+                        if index == self.active && skipped > 0 =>
+                    {
                         self.status = Some(format!(
-                            "{} matches · {} entries could not be read",
-                            tab.entries.len(),
-                            result.skipped
+                            "{} matches · {skipped} entries could not be read",
+                            tab.entries.len()
                         ));
                     }
+                    search::Update::Finished(Err(error)) if index == self.active => {
+                        self.status = Some(format!("Search failed: {error}"));
+                    }
+                    search::Update::Finished(_) => {}
                 }
-                Err(error) if index == self.active => {
-                    self.status = Some(format!("Search failed: {error}"))
-                }
-                Err(_) => {}
             }
         }
+        changed
     }
 
     fn history(&mut self, backwards: bool) -> io::Result<()> {
@@ -437,19 +443,23 @@ impl Browser {
         Ok(())
     }
 
-    fn poll_launches(&mut self) {
+    fn poll_launches(&mut self) -> bool {
+        let mut changed = false;
         self.children.retain_mut(|child| match child.try_wait() {
             Ok(None) => true,
             Ok(Some(exit)) if exit.success() => false,
             Ok(Some(exit)) => {
+                changed = true;
                 self.status = Some(format!("Open failed ({exit})"));
                 false
             }
             Err(error) => {
+                changed = true;
                 self.status = Some(error.to_string());
                 false
             }
         });
+        changed
     }
 
     fn edit_location(&mut self) {
@@ -610,7 +620,8 @@ impl Browser {
         self.last_click = None;
     }
 
-    fn poll_transfer(&mut self) {
+    fn poll_transfer(&mut self) -> bool {
+        let before = self.transfer.as_ref().map(Transfer::processed);
         if let Some(transfer) = &mut self.transfer
             && let Some(status) = transfer.poll(&mut self.clipboard)
         {
@@ -625,6 +636,7 @@ impl Browser {
             self.refresh_tabs();
             self.status = Some(status);
         }
+        before != self.transfer.as_ref().map(Transfer::processed)
     }
 
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
@@ -884,8 +896,9 @@ impl Browser {
     }
 }
 
-mod scaled_icons;
+mod icon_font;
 mod search;
+mod sixel;
 mod transfer;
 use search::Search;
 mod view;
@@ -893,39 +906,62 @@ use transfer::{Clipboard, Mode, Transfer};
 use view::{Areas, TAB_WIDTH, draw, visible_tabs};
 
 fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
-    let large_icons = scaled_icons::supported();
-    let mut icons = Vec::new();
+    let mut font_request = icon_font::IconFont::load_async();
+    let mut font = None;
+    let mut areas = Areas::default();
+    let mut dirty = true;
     loop {
-        browser.poll_launches();
-        browser.poll_transfer();
-        browser.poll_searches();
-        let mut areas = Areas::default();
-        if large_icons {
-            execute!(stdout(), BeginSynchronizedUpdate)?;
+        dirty |= browser.poll_launches();
+        dirty |= browser.poll_transfer();
+        dirty |= browser.poll_searches();
+        dirty |= browser.preview.poll();
+        if let Some(request) = &font_request {
+            match request.try_recv() {
+                Ok(loaded) => {
+                    font = loaded;
+                    font_request = None;
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => font_request = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
-        let rendered = (|| {
-            scaled_icons::erase(&icons)?;
-            icons.clear();
-            terminal.draw(|frame| {
-                let overlay = large_icons.then_some(&mut icons);
-                areas = draw(frame, browser, overlay);
-            })?;
-            scaled_icons::paint(&icons)
-        })();
-        if large_icons {
-            let end = execute!(stdout(), EndSynchronizedUpdate);
-            rendered.and(end)?;
-        } else {
-            rendered?;
+        if dirty {
+            if let Some(font) = &mut font {
+                font.begin_frame()?;
+            }
+            terminal.draw(|frame| areas = draw(frame, browser, font.as_mut()))?;
+            if let Some(font) = &font {
+                font.finish_frame()?;
+            }
+            dirty = false;
         }
-        if !event::poll(Duration::from_millis(250))? {
+        let busy = browser
+            .tabs
+            .iter()
+            .any(|tab| tab.search.as_ref().is_some_and(Search::running))
+            || browser.transfer.is_some()
+            || !browser.children.is_empty()
+            || font_request.is_some()
+            || browser.preview.pending();
+        let timeout = if busy { 40 } else { 250 };
+        if !event::poll(Duration::from_millis(timeout))? {
             continue;
         }
         let result = match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => browser.key(key),
-            Event::Mouse(mouse) => browser.mouse(mouse, areas).map(|()| false),
+            Event::Mouse(mouse)
+                if !matches!(
+                    mouse.kind,
+                    MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+                ) =>
+            {
+                browser.mouse(mouse, areas).map(|()| false)
+            }
+            Event::Resize(_, _) => Ok(false),
             _ => continue,
         };
+        dirty = true;
         match result {
             Ok(true) => return Ok(()),
             Ok(false) => {}

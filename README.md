@@ -17,7 +17,7 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Click or double-click a folder | Select or open the folder |
 | Alt+1 or click Icons | Show the Nerd Font icon grid |
 | Alt+2 or click Details | Show the file list and columns |
-| Ctrl+F or click Search | Find files and folders by name in the current folder and its subfolders |
+| Ctrl+F or click Search | Search the current folder and its subfolders by filename, with results appearing as they are found |
 | Esc in search results | Return to the folder |
 | F9 or click Info | Toggle the Info sidebar |
 | F2 | Rename the selected item |
@@ -44,6 +44,6 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | F5 | Refresh the listing |
 | Q or Esc | Quit |
 
-The browser opens with one file pane in Icons view, with blue Nerd Font folder glyphs and filenames underneath. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Kitty with text sizing support shows grid icons at twice the normal size. Other terminals and multiplexer sessions use normal-sized glyphs. Labels keep their usual size.
+The browser opens with one file pane in Icons view, with blue Nerd Font folder glyphs and filenames underneath. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view uses smooth Sixel images in Foot when terminal pixel dimensions are available. Other terminals get larger tiles rasterized from the same installed Nerd Font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
 
 Local transfers use GNU coreutils and skip destination name conflicts. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
