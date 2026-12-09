@@ -28,6 +28,20 @@ struct Entry {
     metadata: Option<fs::Metadata>,
 }
 
+impl Entry {
+    fn from_path(name: OsString, path: &Path) -> Self {
+        let metadata = fs::symlink_metadata(path).ok();
+        let directory = metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.is_dir() || (metadata.is_symlink() && path.is_dir()));
+        Self {
+            name,
+            directory,
+            metadata,
+        }
+    }
+}
+
 struct Tab {
     directory: PathBuf,
     entries: Vec<Entry>,
@@ -40,6 +54,7 @@ struct Tab {
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     show_hidden: bool,
+    search: Option<Search>,
 }
 
 impl Tab {
@@ -57,6 +72,7 @@ impl Tab {
             back: Vec::new(),
             forward: Vec::new(),
             show_hidden,
+            search: None,
         }
     }
 
@@ -108,6 +124,7 @@ struct Split {
 enum InputAction {
     Location,
     NewFolder,
+    Search,
     Rename(OsString),
 }
 
@@ -121,6 +138,7 @@ impl Input {
         match self.action {
             InputAction::Location => "Location",
             InputAction::NewFolder => "New folder",
+            InputAction::Search => "Search filenames",
             InputAction::Rename(_) => "Rename",
         }
     }
@@ -228,11 +246,7 @@ impl Browser {
             let item = item?;
             let name = item.file_name();
             if show_hidden || !name.as_encoded_bytes().starts_with(b".") {
-                entries.push(Entry {
-                    name,
-                    directory: item.path().is_dir(),
-                    metadata: fs::symlink_metadata(item.path()).ok(),
-                });
+                entries.push(Entry::from_path(name, &item.path()));
             }
         }
         entries.sort_by(|left, right| {
@@ -245,20 +259,28 @@ impl Browser {
     }
 
     fn replace_listing(&mut self, entries: Vec<Entry>, preferred: Option<&OsString>) {
+        let tab = &mut self.tabs[self.active];
+        Self::set_listing(tab, entries, preferred);
+        self.last_click = None;
+        self.status = None;
+    }
+
+    fn set_listing(tab: &mut Tab, entries: Vec<Entry>, preferred: Option<&OsString>) {
         let cursor = preferred
             .and_then(|name| entries.iter().position(|entry| &entry.name == name))
             .or_else(|| (!entries.is_empty()).then_some(0));
-        let tab = &mut self.tabs[self.active];
         tab.entries = entries;
         tab.cursor = ListState::default().with_selected(cursor);
         tab.selected = cursor.into_iter().collect();
         tab.anchor = cursor;
         tab.tile_offset = 0;
-        self.last_click = None;
-        self.status = None;
     }
 
     fn refresh_tab(tab: &mut Tab, show_hidden: bool) -> io::Result<()> {
+        if let Some(search) = &tab.search {
+            Self::start_search(tab, search.query.clone(), show_hidden)?;
+            return Ok(());
+        }
         let entries = Self::read(&tab.directory, show_hidden)?;
         let lookup: HashMap<_, _> = entries
             .iter()
@@ -290,6 +312,7 @@ impl Browser {
 
     fn load(&mut self, directory: PathBuf) -> io::Result<PathBuf> {
         let entries = Self::read(&directory, self.tabs[self.active].show_hidden)?;
+        self.tabs[self.active].search = None;
         let previous = std::mem::replace(&mut self.tabs[self.active].directory, directory);
         let preferred = previous
             .strip_prefix(&self.tabs[self.active].directory)
@@ -301,7 +324,9 @@ impl Browser {
     }
 
     fn navigate(&mut self, directory: PathBuf) -> io::Result<()> {
-        if directory != self.tabs[self.active].directory {
+        if directory == self.tabs[self.active].directory {
+            self.exit_search()?;
+        } else {
             let previous = self.load(directory)?;
             self.tabs[self.active].back.push(previous);
             self.tabs[self.active].forward.clear();
@@ -309,7 +334,61 @@ impl Browser {
         Ok(())
     }
 
+    fn start_search(tab: &mut Tab, query: String, show_hidden: bool) -> io::Result<()> {
+        let job = Search::start(tab.directory.clone(), query, show_hidden)?;
+        tab.search = Some(job);
+        tab.show_hidden = show_hidden;
+        Self::set_listing(tab, Vec::new(), None);
+        Ok(())
+    }
+
+    fn edit_search(&mut self) {
+        let text = self.tabs[self.active]
+            .search
+            .as_ref()
+            .map_or_else(String::new, |search| search.query.clone());
+        self.start_input(InputAction::Search, text);
+    }
+
+    fn exit_search(&mut self) -> io::Result<bool> {
+        let tab = &mut self.tabs[self.active];
+        if tab.search.is_none() {
+            return Ok(false);
+        }
+        let entries = Self::read(&tab.directory, tab.show_hidden)?;
+        tab.search = None;
+        self.replace_listing(entries, None);
+        Ok(true)
+    }
+
+    fn poll_searches(&mut self) {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(result) = tab.search.as_mut().and_then(Search::poll) else {
+                continue;
+            };
+            match result {
+                Ok(result) => {
+                    Self::set_listing(tab, result.entries, None);
+                    if index == self.active && result.skipped > 0 {
+                        self.status = Some(format!(
+                            "{} matches · {} entries could not be read",
+                            tab.entries.len(),
+                            result.skipped
+                        ));
+                    }
+                }
+                Err(error) if index == self.active => {
+                    self.status = Some(format!("Search failed: {error}"))
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     fn history(&mut self, backwards: bool) -> io::Result<()> {
+        if backwards && self.exit_search()? {
+            return Ok(());
+        }
         let history = if backwards {
             &self.tabs[self.active].back
         } else {
@@ -396,7 +475,11 @@ impl Browser {
             .first()
             .and_then(|&index| tab.entries.get(index))
         {
-            let text = entry.name.to_str().unwrap_or_default().to_owned();
+            let text = Path::new(&entry.name)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned();
             self.start_input(InputAction::Rename(entry.name.clone()), text);
         }
     }
@@ -418,6 +501,16 @@ impl Browser {
             let path = tab.directory.join(&input.text);
             return self.navigate(path.canonicalize()?);
         }
+        if matches!(input.action, InputAction::Search) {
+            let query = input.text.trim();
+            if query.is_empty() {
+                self.exit_search()?;
+            } else {
+                let tab = &mut self.tabs[self.active];
+                Self::start_search(tab, query.to_owned(), tab.show_hidden)?;
+            }
+            return Ok(());
+        }
         let name = &input.text;
         if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains('/') {
             return Err(io::Error::new(
@@ -425,12 +518,12 @@ impl Browser {
                 "Enter a single file or folder name",
             ));
         }
-        let path = tab.directory.join(name);
         match &input.action {
-            InputAction::Location => unreachable!(),
-            InputAction::NewFolder => fs::create_dir(path)?,
+            InputAction::Location | InputAction::Search => unreachable!(),
+            InputAction::NewFolder => fs::create_dir(tab.directory.join(name))?,
             InputAction::Rename(original) => {
                 let source = tab.directory.join(original);
+                let path = source.with_file_name(name);
                 transfer::rename(&source, &path)?;
                 if let Some(clipboard) = &mut self.clipboard {
                     for queued in &mut clipboard.paths {
@@ -563,6 +656,9 @@ impl Browser {
                     transfer.cancel();
                 }
             }
+            (KeyCode::Esc, KeyModifiers::NONE) if self.tabs[self.active].search.is_some() => {
+                self.exit_search()?;
+            }
             (KeyCode::Char('q') | KeyCode::Esc, KeyModifiers::NONE) => {
                 return Ok(self.transfer.is_none());
             }
@@ -613,6 +709,7 @@ impl Browser {
                 self.switch_tab(self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1));
             }
             (KeyCode::Char('l'), KeyModifiers::CONTROL) => self.edit_location(),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL) => self.edit_search(),
             (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
                 let tab = &mut self.tabs[self.active];
                 tab.selected = (0..tab.entries.len()).collect();
@@ -689,6 +786,9 @@ impl Browser {
                 if index < self.tabs.len() && index < areas.first_tab + visible_tabs(areas.tabs) {
                     self.switch_tab(index);
                 }
+            }
+            MouseEventKind::Down(MouseButton::Left) if areas.search_button.contains(point) => {
+                self.edit_search()
             }
             MouseEventKind::Down(MouseButton::Left) if areas.info_button.contains(point) => {
                 self.show_info = !self.show_info;
@@ -783,7 +883,9 @@ impl Browser {
     }
 }
 
+mod search;
 mod transfer;
+use search::Search;
 mod view;
 use transfer::{Clipboard, Mode, Transfer};
 use view::{Areas, TAB_WIDTH, draw, visible_tabs};
@@ -792,6 +894,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
     loop {
         browser.poll_launches();
         browser.poll_transfer();
+        browser.poll_searches();
         let mut areas = Areas::default();
         terminal.draw(|frame| areas = draw(frame, browser))?;
         if !event::poll(Duration::from_millis(250))? {

@@ -26,9 +26,6 @@ const ACCENT: Color = Color::Rgb(109, 169, 235);
 const MUTED: Color = Color::Rgb(162, 177, 201);
 const TEXT: Color = Color::Rgb(223, 232, 247);
 const SELECTED: Color = Color::Rgb(76, 92, 125);
-const FOLDER_TOP: Color = Color::Rgb(78, 116, 163);
-const FOLDER_BODY: Color = Color::Rgb(91, 152, 224);
-const PAPER: Color = Color::Rgb(182, 209, 245);
 
 pub(crate) fn visible_tabs(area: Rect) -> usize {
     usize::from(area.width / TAB_WIDTH).max(1)
@@ -46,6 +43,7 @@ pub(crate) struct Areas {
     pub location: Rect,
     pub navigation: [Rect; 4],
     pub split_button: Rect,
+    pub search_button: Rect,
     pub view_button: Rect,
     pub info_button: Rect,
     pub tabs: Rect,
@@ -162,13 +160,13 @@ fn icon(entry: &Entry) -> (&'static str, Color) {
         "mp4" | "mkv" | "webm" | "mov" => ("", Color::Magenta),
         "zip" | "tar" | "gz" | "xz" | "7z" | "zst" => ("", Color::Yellow),
         "pdf" => ("", Color::Red),
-        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "sh" => ("", ACCENT),
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "sh" | "json" | "toml" => ("", ACCENT),
         "md" | "txt" | "log" => ("", Color::Reset),
         _ => ("", Color::Reset),
     }
 }
 
-pub(crate) const TILE_HEIGHT: usize = 6;
+pub(crate) const TILE_HEIGHT: usize = 5;
 fn tile_columns(area: Rect) -> usize {
     (usize::from(area.width) / 18).max(1)
 }
@@ -215,37 +213,12 @@ fn draw_tiles(frame: &mut Frame, rows: Rect, tab: &mut Tab, active: bool) {
         } else {
             BACKGROUND
         });
+        let icon_style = Style::default().fg(if color == Color::Reset { MUTED } else { color });
         let mut lines = Vec::new();
-        if area.width >= 9 && area.height >= 4 {
-            if entry.directory {
-                lines.push(Line::styled("▗▄▄▖   ", Style::default().fg(FOLDER_TOP)));
-                lines.push(Line::styled(
-                    "▐▀▀▀▀▀▌",
-                    Style::default().fg(PAPER).bg(FOLDER_TOP),
-                ));
-                lines.push(Line::from(vec![
-                    Span::styled("▐██", Style::default().fg(FOLDER_BODY)),
-                    Span::styled(
-                        glyph,
-                        Style::default().fg(Color::Rgb(38, 74, 114)).bg(FOLDER_BODY),
-                    ),
-                    Span::styled("██▌", Style::default().fg(FOLDER_BODY)),
-                ]));
-                lines.push(Line::styled(" ▀▀▀▀▀ ", Style::default().fg(FOLDER_BODY)));
-            } else {
-                let ink = if color == Color::Reset { MUTED } else { color };
-                lines.push(Line::styled("▗▄▄▖ ", Style::default().fg(ink)));
-                lines.push(Line::from(vec![
-                    Span::styled("▐█", Style::default().fg(ink)),
-                    Span::styled(glyph, Style::default().fg(BACKGROUND).bg(ink)),
-                    Span::styled("█▌", Style::default().fg(ink)),
-                ]));
-                lines.push(Line::styled("▐███▌", Style::default().fg(ink)));
-                lines.push(Line::styled(" ▀▀▀ ", Style::default().fg(ink)));
-            }
-        } else {
-            lines.push(Line::styled(glyph, Style::default().fg(color)));
+        if area.height >= 3 {
+            lines.push(Line::default());
         }
+        lines.push(Line::styled(glyph, icon_style));
         let name = display_name(entry);
         let width = usize::from(area.width.saturating_sub(1));
         let label = if name.width() > width && width > 0 {
@@ -277,9 +250,14 @@ fn draw_pane(
     };
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
+    let empty = match tab.search.as_ref() {
+        Some(search) if search.running() => " Searching subfolders…",
+        Some(_) => " No matching files or folders",
+        None => " Empty folder",
+    };
     if tab.icons {
         if tab.entries.is_empty() {
-            frame.render_widget(Paragraph::new(" Empty folder"), inner);
+            frame.render_widget(Paragraph::new(empty), inner);
         } else if !inner.is_empty() {
             draw_tiles(frame, inner, tab, active);
         }
@@ -317,7 +295,7 @@ fn draw_pane(
         divider,
     );
     if tab.entries.is_empty() {
-        frame.render_widget(Paragraph::new(" Empty folder"), rows);
+        frame.render_widget(Paragraph::new(empty), rows);
     } else {
         let items = tab.entries.iter().enumerate().map(|(index, entry)| {
             let marker = if tab.selected.contains(&index) {
@@ -530,35 +508,53 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             frame.set_cursor_position((location.x + (width - offset), location.y));
         }
     } else {
-        let path = display_path(&browser.tabs[active]);
+        let tab = &browser.tabs[active];
+        let path = match &tab.search {
+            Some(search) => format!(
+                "{} · {}",
+                display_path(tab),
+                search.query.replace(char::is_control, "�")
+            ),
+            None => display_path(tab),
+        };
         let mut location = location;
+        if location.width >= 10 {
+            areas.search_button = Rect::new(location.right() - 4, location.y, 4, location.height);
+            location.width -= 4;
+            frame.render_widget(
+                Paragraph::new("\u{f002}")
+                    .style(Style::default().fg(ACCENT))
+                    .centered(),
+                areas.search_button,
+            );
+        }
         if location.width >= 64 {
             areas.split_button = Rect::new(location.right() - 13, location.y, 13, location.height);
             areas.info_button = Rect::new(location.right() - 24, location.y, 11, location.height);
             areas.view_button = Rect::new(location.right() - 36, location.y, 12, location.height);
             location.width -= 36;
             let view_label = if browser.tabs[active].icons {
-                "[ Details ]"
+                " \u{f03a} Details"
             } else {
-                "[ Icons ]"
+                " \u{f009} Icons"
             };
             frame.render_widget(
                 Paragraph::new(view_label).style(Style::default().fg(ACCENT)),
                 areas.view_button,
             );
             let info_label = if browser.show_info {
-                "[ −Info ]"
+                " \u{f05a} Hide"
             } else {
-                "[ Info ]"
+                " \u{f05a} Info"
             };
             frame.render_widget(
                 Paragraph::new(info_label).style(Style::default().fg(ACCENT)),
                 areas.info_button,
             );
             let split_text = if browser.split.is_some() {
-                "[ F3 Single ]"
+                " \u{f096} Single"
             } else {
-                "[ F3 Split ]"
+                " \u{f0db} Split"
             };
             frame.render_widget(
                 Paragraph::new(split_text).style(Style::default().fg(ACCENT)),
@@ -566,9 +562,9 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             );
             let tab = &browser.tabs[active];
             for (index, (label, enabled)) in [
-                ("←", !tab.back.is_empty()),
-                ("→", !tab.forward.is_empty()),
-                ("↑", tab.directory.parent().is_some()),
+                ("\u{f060}", !tab.back.is_empty()),
+                ("\u{f061}", !tab.forward.is_empty()),
+                ("\u{f062}", tab.directory.parent().is_some()),
                 ("", true),
             ]
             .into_iter()
@@ -698,6 +694,19 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
         tab.entries.len() - folders,
         tab.selected.len()
     );
+    let summary = if let Some(search) = &tab.search {
+        if search.running() {
+            " Searching subfolders…  │  Esc to stop".to_owned()
+        } else {
+            format!(
+                " {} matches  │  {} selected  │  Esc to return to folder",
+                tab.entries.len(),
+                tab.selected.len()
+            )
+        }
+    } else {
+        summary
+    };
     let progress = browser
         .transfer
         .as_ref()
@@ -779,7 +788,7 @@ mod tests {
         assert!(areas.panes[1].is_none());
     }
     #[test]
-    fn icon_grid_and_info_are_opt_in() {
+    fn icon_grid_is_default_and_info_is_opt_in() {
         let directory = tempfile::tempdir().unwrap();
         fs::create_dir(directory.path().join("Documents")).unwrap();
         let mut browser = Browser::new(directory.path().to_owned()).unwrap();
