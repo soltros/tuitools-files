@@ -53,6 +53,10 @@ impl Search {
         })
     }
 
+    pub(crate) fn cancel(&mut self) {
+        self.job = None;
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.job.is_some()
     }

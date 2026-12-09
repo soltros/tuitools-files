@@ -6,6 +6,7 @@ use std::{
     io::{self, stdout},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -55,6 +56,7 @@ struct Tab {
     forward: Vec<PathBuf>,
     show_hidden: bool,
     search: Option<Search>,
+    listing: Option<listing::Job>,
 }
 
 impl Tab {
@@ -73,6 +75,7 @@ impl Tab {
             forward: Vec::new(),
             show_hidden,
             search: None,
+            listing: None,
         }
     }
 
@@ -179,10 +182,9 @@ impl Browser {
             }
         }
         places.push(("File System", PathBuf::from("/")));
-        let directory = directory.canonicalize()?;
-        let entries = Self::read(&directory, false)?;
+        let tab = Self::directory_tab(directory, false)?;
         Ok(Self {
-            tabs: vec![Tab::new(directory, entries, false)],
+            tabs: vec![tab],
             active: 0,
             split: None,
             show_info: false,
@@ -197,14 +199,21 @@ impl Browser {
         })
     }
 
-    fn new_tab(&mut self) -> io::Result<()> {
-        let directory = self.tabs[self.active].directory.clone();
-        let entries = Self::read(&directory, self.tabs[self.active].show_hidden)?;
-        self.tabs.push(Tab::new(
+    fn directory_tab(directory: PathBuf, show_hidden: bool) -> io::Result<Tab> {
+        let mut tab = Tab::new(directory.clone(), Vec::new(), show_hidden);
+        tab.listing = Some(listing::Job::start(
             directory,
-            entries,
-            self.tabs[self.active].show_hidden,
-        ));
+            listing::Action::Refresh(None),
+            show_hidden,
+        )?);
+        Ok(tab)
+    }
+
+    fn new_tab(&mut self) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        let directory = tab.listing.as_ref().map_or(&tab.directory, |job| &job.path);
+        self.tabs
+            .push(Self::directory_tab(directory.clone(), tab.show_hidden)?);
         self.switch_tab(self.tabs.len() - 1);
         Ok(())
     }
@@ -215,9 +224,9 @@ impl Browser {
                 if self.active == 0 { 1 } else { self.active - 1 }
             } else {
                 let tab = &self.tabs[self.active];
-                let entries = Self::read(&tab.directory, tab.show_hidden)?;
+                let directory = tab.listing.as_ref().map_or(&tab.directory, |job| &job.path);
                 self.tabs
-                    .push(Tab::new(tab.directory.clone(), entries, tab.show_hidden));
+                    .push(Self::directory_tab(directory.clone(), tab.show_hidden)?);
                 1
             };
             self.split = Some(Split {
@@ -240,9 +249,15 @@ impl Browser {
         self.last_click = None;
     }
 
-    fn read(directory: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+    fn read(directory: &Path, show_hidden: bool, cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
         let mut entries = Vec::new();
         for item in fs::read_dir(directory)? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Directory load cancelled",
+                ));
+            }
             let item = item?;
             let name = item.file_name();
             if show_hidden || !name.as_encoded_bytes().starts_with(b".") {
@@ -258,13 +273,6 @@ impl Browser {
         Ok(entries)
     }
 
-    fn replace_listing(&mut self, entries: Vec<Entry>, preferred: Option<&OsString>) {
-        let tab = &mut self.tabs[self.active];
-        Self::set_listing(tab, entries, preferred);
-        self.last_click = None;
-        self.status = None;
-    }
-
     fn set_listing(tab: &mut Tab, entries: Vec<Entry>, preferred: Option<&OsString>) {
         let cursor = preferred
             .and_then(|name| entries.iter().position(|entry| &entry.name == name))
@@ -277,11 +285,35 @@ impl Browser {
     }
 
     fn refresh_tab(tab: &mut Tab, show_hidden: bool) -> io::Result<()> {
-        if let Some(search) = &tab.search {
-            Self::start_search(tab, search.query.clone(), show_hidden)?;
+        if tab
+            .listing
+            .as_ref()
+            .is_some_and(|job| !matches!(job.action, listing::Action::Refresh(_)))
+        {
             return Ok(());
         }
-        let entries = Self::read(&tab.directory, show_hidden)?;
+        if let Some(search) = &tab.search {
+            return Self::start_search(tab, search.query.clone(), show_hidden);
+        }
+        tab.listing = Some(listing::Job::start(
+            tab.directory.clone(),
+            listing::Action::Refresh(None),
+            show_hidden,
+        )?);
+        Ok(())
+    }
+
+    fn apply_refresh(
+        tab: &mut Tab,
+        entries: Vec<Entry>,
+        show_hidden: bool,
+        preferred: Option<&OsString>,
+    ) {
+        if let Some(preferred) = preferred {
+            Self::set_listing(tab, entries, Some(preferred));
+            tab.show_hidden = show_hidden;
+            return;
+        }
         let lookup: HashMap<_, _> = entries
             .iter()
             .enumerate()
@@ -294,13 +326,16 @@ impl Browser {
             .and_then(remap)
             .or_else(|| (!entries.is_empty()).then_some(0));
         let anchor = tab.anchor.and_then(remap).or(cursor);
-        let selected = tab.selected.iter().copied().filter_map(remap).collect();
+        let selected = if tab.entries.is_empty() {
+            cursor.into_iter().collect()
+        } else {
+            tab.selected.iter().copied().filter_map(remap).collect()
+        };
         tab.entries = entries;
         tab.cursor.select(cursor);
         tab.selected = selected;
         tab.anchor = anchor;
         tab.show_hidden = show_hidden;
-        Ok(())
     }
 
     fn refresh_listing(&mut self, show_hidden: bool) -> io::Result<()> {
@@ -310,32 +345,87 @@ impl Browser {
         Ok(())
     }
 
-    fn load(&mut self, directory: PathBuf) -> io::Result<PathBuf> {
-        let entries = Self::read(&directory, self.tabs[self.active].show_hidden)?;
-        self.tabs[self.active].search = None;
-        let previous = std::mem::replace(&mut self.tabs[self.active].directory, directory);
-        let preferred = previous
-            .strip_prefix(&self.tabs[self.active].directory)
-            .ok()
-            .and_then(|relative| relative.components().next())
-            .map(|component| component.as_os_str().to_os_string());
-        self.replace_listing(entries, preferred.as_ref());
-        Ok(previous)
+    fn request_directory(&mut self, directory: PathBuf, action: listing::Action) -> io::Result<()> {
+        let tab = &mut self.tabs[self.active];
+        tab.listing = Some(listing::Job::start(directory, action, tab.show_hidden)?);
+        if let Some(search) = &mut tab.search {
+            search.cancel();
+        }
+        self.status = None;
+        self.last_click = None;
+        Ok(())
     }
 
     fn navigate(&mut self, directory: PathBuf) -> io::Result<()> {
-        if directory == self.tabs[self.active].directory {
+        if directory == self.tabs[self.active].directory && self.tabs[self.active].listing.is_none()
+        {
             self.exit_search()?;
-        } else {
-            let previous = self.load(directory)?;
-            self.tabs[self.active].back.push(previous);
-            self.tabs[self.active].forward.clear();
+            return Ok(());
         }
-        Ok(())
+        self.request_directory(directory, listing::Action::Navigate)
+    }
+
+    fn poll_directories(&mut self) -> bool {
+        let mut changed = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(result) = tab.listing.as_ref().and_then(listing::Job::poll) else {
+                continue;
+            };
+            let Some(job) = tab.listing.take() else {
+                continue;
+            };
+            changed = true;
+            let (directory, entries) = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    if index == self.active {
+                        self.status =
+                            Some(format!("Could not open {}: {error}", job.path.display()));
+                    }
+                    continue;
+                }
+            };
+            match &job.action {
+                listing::Action::Refresh(preferred) => {
+                    tab.directory = directory;
+                    Self::apply_refresh(tab, entries, job.show_hidden, preferred.as_ref());
+                }
+                _ => {
+                    tab.search = None;
+                    let previous = std::mem::replace(&mut tab.directory, directory);
+                    let preferred = previous
+                        .strip_prefix(&tab.directory)
+                        .ok()
+                        .and_then(|relative| relative.components().next())
+                        .map(|component| component.as_os_str().to_os_string());
+                    Self::set_listing(tab, entries, preferred.as_ref());
+                    match job.action {
+                        listing::Action::Navigate if previous != tab.directory => {
+                            tab.back.push(previous);
+                            tab.forward.clear();
+                        }
+                        listing::Action::Back => {
+                            tab.back.pop();
+                            tab.forward.push(previous);
+                        }
+                        listing::Action::Forward => {
+                            tab.forward.pop();
+                            tab.back.push(previous);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if index == self.active {
+                self.last_click = None;
+            }
+        }
+        changed
     }
 
     fn start_search(tab: &mut Tab, query: String, show_hidden: bool) -> io::Result<()> {
         let job = Search::start(tab.directory.clone(), query, show_hidden)?;
+        tab.listing = None;
         tab.search = Some(job);
         tab.show_hidden = show_hidden;
         Self::set_listing(tab, Vec::new(), None);
@@ -351,13 +441,11 @@ impl Browser {
     }
 
     fn exit_search(&mut self) -> io::Result<bool> {
-        let tab = &mut self.tabs[self.active];
+        let tab = &self.tabs[self.active];
         if tab.search.is_none() {
             return Ok(false);
         }
-        let entries = Self::read(&tab.directory, tab.show_hidden)?;
-        tab.search = None;
-        self.replace_listing(entries, None);
+        self.request_directory(tab.directory.clone(), listing::Action::LeaveSearch)?;
         Ok(true)
     }
 
@@ -402,14 +490,12 @@ impl Browser {
             &self.tabs[self.active].forward
         };
         if let Some(directory) = history.last().cloned() {
-            let previous = self.load(directory)?;
-            if backwards {
-                self.tabs[self.active].back.pop();
-                self.tabs[self.active].forward.push(previous);
+            let action = if backwards {
+                listing::Action::Back
             } else {
-                self.tabs[self.active].forward.pop();
-                self.tabs[self.active].back.push(previous);
-            }
+                listing::Action::Forward
+            };
+            self.request_directory(directory, action)?;
         }
         Ok(())
     }
@@ -510,7 +596,7 @@ impl Browser {
         let tab = &self.tabs[self.active];
         if matches!(input.action, InputAction::Location) {
             let path = tab.directory.join(&input.text);
-            return self.navigate(path.canonicalize()?);
+            return self.navigate(path);
         }
         if matches!(input.action, InputAction::Search) {
             let query = input.text.trim();
@@ -551,12 +637,10 @@ impl Browser {
         }
         self.refresh_tabs();
         let tab = &mut self.tabs[self.active];
-        if let Some(index) = tab
-            .entries
-            .iter()
-            .position(|entry| entry.name == name.as_str())
+        if let Some(job) = &mut tab.listing
+            && matches!(job.action, listing::Action::Refresh(_))
         {
-            tab.select(index, KeyModifiers::NONE);
+            job.action = listing::Action::Refresh(Some(name.into()));
         }
         Ok(())
     }
@@ -662,12 +746,28 @@ impl Browser {
             return Ok(false);
         }
 
+        if self.tabs[self.active].listing.is_some()
+            && matches!(
+                (key.code, key.modifiers),
+                (
+                    KeyCode::F(2) | KeyCode::F(7) | KeyCode::Delete | KeyCode::Enter,
+                    _
+                ) | (KeyCode::Char('c' | 'x' | 'v' | 'f'), KeyModifiers::CONTROL)
+                    | (KeyCode::Char('n' | 'N'), _)
+            )
+        {
+            return Ok(false);
+        }
         self.last_click = None;
         match (key.code, key.modifiers) {
             (KeyCode::Esc, KeyModifiers::NONE) if self.transfer.is_some() => {
                 if let Some(transfer) = &self.transfer {
                     transfer.cancel();
                 }
+            }
+            (KeyCode::Esc, KeyModifiers::NONE) if self.tabs[self.active].listing.is_some() => {
+                self.tabs[self.active].listing = None;
+                self.status = Some("Directory load cancelled".into());
             }
             (KeyCode::Esc, KeyModifiers::NONE) if self.tabs[self.active].search.is_some() => {
                 self.exit_search()?;
@@ -800,7 +900,10 @@ impl Browser {
                     self.switch_tab(index);
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if areas.search_button.contains(point) => {
+            MouseEventKind::Down(MouseButton::Left)
+                if areas.search_button.contains(point)
+                    && self.tabs[self.active].listing.is_none() =>
+            {
                 self.edit_search()
             }
             MouseEventKind::Down(MouseButton::Left) if areas.info_button.contains(point) => {
@@ -837,7 +940,9 @@ impl Browser {
                     self.navigate(self.places[index].1.clone())?;
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if files.contains(point) => {
+            MouseEventKind::Down(MouseButton::Left)
+                if files.contains(point) && self.tabs[self.active].listing.is_none() =>
+            {
                 let tab = &self.tabs[self.active];
                 let row = usize::from(point.y - files.y);
                 let index = if tab.icons {
@@ -897,6 +1002,7 @@ impl Browser {
 }
 
 mod icon_font;
+mod listing;
 mod search;
 mod sixel;
 mod transfer;
@@ -914,6 +1020,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         dirty |= browser.poll_launches();
         dirty |= browser.poll_transfer();
         dirty |= browser.poll_searches();
+        dirty |= browser.poll_directories();
         dirty |= browser.preview.poll();
         if let Some(request) = &font_request {
             match request.try_recv() {
@@ -936,14 +1043,13 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
             }
             dirty = false;
         }
-        let busy = browser
-            .tabs
-            .iter()
-            .any(|tab| tab.search.as_ref().is_some_and(Search::running))
-            || browser.transfer.is_some()
-            || !browser.children.is_empty()
-            || font_request.is_some()
-            || browser.preview.pending();
+        let busy =
+            browser.tabs.iter().any(|tab| {
+                tab.listing.is_some() || tab.search.as_ref().is_some_and(Search::running)
+            }) || browser.transfer.is_some()
+                || !browser.children.is_empty()
+                || font_request.is_some()
+                || browser.preview.pending();
         let timeout = if busy { 40 } else { 250 };
         if !event::poll(Duration::from_millis(timeout))? {
             continue;
@@ -1020,6 +1126,52 @@ mod tests {
         tab.select(3, KeyModifiers::CONTROL);
         assert_eq!(tab.selected, BTreeSet::from([0]));
         assert_eq!(tab.cursor.selected(), Some(3));
+    }
+
+    #[test]
+    fn navigation_commits_only_the_latest_successful_load() {
+        let root = tempfile::tempdir().unwrap();
+        let one = root.path().join("one");
+        let two = root.path().join("two");
+        fs::create_dir(&one).unwrap();
+        fs::create_dir(&two).unwrap();
+        fs::write(two.join("file"), "").unwrap();
+        let mut browser = Browser::new(root.path().to_path_buf()).unwrap();
+        wait_for_listing(&mut browser);
+        let original = browser.tabs[0].directory.clone();
+
+        browser.navigate(one).unwrap();
+        browser.navigate(two.clone()).unwrap();
+        assert_eq!(browser.tabs[0].directory, original);
+        assert!(browser.tabs[0].back.is_empty());
+        wait_for_listing(&mut browser);
+        assert_eq!(browser.tabs[0].directory, two.canonicalize().unwrap());
+        assert_eq!(browser.tabs[0].entries[0].name, "file");
+        assert_eq!(browser.tabs[0].back, std::slice::from_ref(&original));
+
+        browser.navigate(root.path().join("missing")).unwrap();
+        wait_for_listing(&mut browser);
+        assert!(
+            browser
+                .status
+                .as_deref()
+                .unwrap()
+                .contains("Could not open")
+        );
+        assert_eq!(browser.tabs[0].directory, two.canonicalize().unwrap());
+
+        browser.history(true).unwrap();
+        wait_for_listing(&mut browser);
+        assert_eq!(browser.tabs[0].directory, original);
+    }
+
+    pub(crate) fn wait_for_listing(browser: &mut Browser) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while browser.tabs.iter().any(|tab| tab.listing.is_some()) {
+            assert!(Instant::now() < deadline, "listing worker timed out");
+            browser.poll_directories();
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn test_tab() -> Tab {

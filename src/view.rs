@@ -275,10 +275,11 @@ fn draw_pane(
     };
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
-    let empty = match tab.search.as_ref() {
-        Some(search) if search.running() => " Searching subfolders…",
-        Some(_) => " No matching files or folders",
-        None => " Empty folder",
+    let empty = match (tab.listing.is_some(), tab.search.as_ref()) {
+        (true, _) => " Loading folder…",
+        (_, Some(search)) if search.running() => " Searching subfolders…",
+        (_, Some(_)) => " No matching files or folders",
+        (_, None) => " Empty folder",
     };
     if tab.icons {
         if tab.entries.is_empty() {
@@ -775,9 +776,15 @@ pub(crate) fn draw(
         tab.entries.len() - folders,
         tab.selected.len()
     );
-    let summary = if let Some(search) = &tab.search {
+    let summary = if let Some(job) = &tab.listing {
+        let path = job.path.to_string_lossy().replace(char::is_control, "�");
+        format!(" Loading {path}  │  Esc to cancel")
+    } else if let Some(search) = &tab.search {
         if search.running() {
-            " Searching subfolders…  │  Esc to stop".to_owned()
+            format!(
+                " Searching subfolders…  │  {} matches  │  Esc to stop",
+                tab.entries.len()
+            )
         } else {
             format!(
                 " {} matches  │  {} selected  │  Esc to return to folder",
@@ -873,6 +880,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         fs::create_dir(directory.path().join("Documents")).unwrap();
         let mut browser = Browser::new(directory.path().to_owned()).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         let mut areas = Areas::default();
         terminal
