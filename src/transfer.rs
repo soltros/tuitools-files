@@ -1,0 +1,229 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Copy,
+    Move,
+}
+
+impl Mode {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Move => "Move",
+        }
+    }
+}
+
+pub(crate) struct Clipboard {
+    pub mode: Mode,
+    pub paths: Vec<PathBuf>,
+}
+
+enum Update {
+    Item(PathBuf, io::Result<()>),
+    Finished,
+}
+
+pub(crate) struct Transfer {
+    updates: Receiver<Update>,
+    cancel: Arc<AtomicBool>,
+    mode: Mode,
+    total: usize,
+    succeeded: usize,
+    failed: usize,
+    first_error: Option<String>,
+}
+
+impl Transfer {
+    pub(crate) fn start(clipboard: &Clipboard, destination: PathBuf) -> io::Result<Self> {
+        let Clipboard { mode, paths } = clipboard;
+        let mode = *mode;
+        let paths = paths.clone();
+        let total = paths.len();
+        let (send, updates) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancellation = Arc::clone(&cancel);
+        thread::Builder::new()
+            .name("file-transfer".into())
+            .spawn(move || {
+                for source in paths {
+                    if cancellation.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let result = transfer_item(mode, &source, &destination);
+                    if send.send(Update::Item(source, result)).is_err() {
+                        return;
+                    }
+                }
+                let _ = send.send(Update::Finished);
+            })?;
+
+        Ok(Self {
+            updates,
+            cancel,
+            mode,
+            total,
+            succeeded: 0,
+            failed: 0,
+            first_error: None,
+        })
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn progress(&self) -> String {
+        let state = if self.cancel.load(Ordering::Relaxed) {
+            " · Stopping after current item"
+        } else {
+            " · Esc to stop after current item"
+        };
+        format!(
+            "{} · {}/{} processed{state}",
+            self.mode.verb(),
+            self.succeeded + self.failed,
+            self.total
+        )
+    }
+
+    pub(crate) fn poll(&mut self, clipboard: &mut Clipboard) -> Option<String> {
+        loop {
+            match self.updates.try_recv() {
+                Ok(Update::Item(source, Ok(()))) => {
+                    self.succeeded += 1;
+                    if self.mode == Mode::Move {
+                        clipboard.paths.retain(|path| path != &source);
+                    }
+                }
+                Ok(Update::Item(source, Err(error))) => {
+                    self.failed += 1;
+                    self.first_error.get_or_insert_with(|| {
+                        format!(
+                            "{}: {error}",
+                            source
+                                .file_name()
+                                .unwrap_or(source.as_os_str())
+                                .to_string_lossy()
+                        )
+                    });
+                }
+                Ok(Update::Finished) => {
+                    let remaining = self.total - self.succeeded - self.failed;
+                    let mut result = format!("{} · {} completed", self.mode.verb(), self.succeeded);
+                    if self.failed > 0 {
+                        result.push_str(&format!(" · {} failed", self.failed));
+                    }
+                    if remaining > 0 {
+                        result.push_str(&format!(" · {remaining} stopped"));
+                    }
+                    if let Some(error) = &self.first_error {
+                        result.push_str(" · ");
+                        result.push_str(error);
+                    }
+                    return Some(result);
+                }
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Some("Transfer ended unexpectedly".into());
+                }
+            }
+        }
+    }
+}
+
+fn transfer_item(mode: Mode, source: &Path, destination: &Path) -> io::Result<()> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid source name"))?;
+    let target = destination.join(name);
+    if fs::symlink_metadata(source)?.is_dir()
+        && destination
+            .canonicalize()?
+            .starts_with(source.canonicalize()?)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot transfer a folder into itself",
+        ));
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Destination already exists",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if mode == Mode::Copy {
+        let staging = tempfile::Builder::new()
+            .prefix(".tuitools-copy-")
+            .tempdir_in(destination)?;
+        let staged_file = staging.path().join("item");
+        run_command("cp", &["--archive"], source, &staged_file)?;
+        run_command(
+            "mv",
+            &["--no-copy", "--update=none-fail"],
+            &staged_file,
+            &target,
+        )
+    } else {
+        run_command("mv", &["--update=none-fail"], source, &target)
+    }
+}
+
+fn run_command(program: &str, options: &[&str], source: &Path, target: &Path) -> io::Result<()> {
+    let output = Command::new(program)
+        .args(options)
+        .args(["--no-target-directory", "--"])
+        .arg(source)
+        .arg(target)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = stderr.lines().next().unwrap_or("Transfer command failed");
+    Err(io::Error::other(message.replace(char::is_control, "�")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_copy_preserves_an_existing_destination_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        let target = destination.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("incoming"), "source content").unwrap();
+        fs::write(target.join("existing"), "destination content").unwrap();
+
+        let error = transfer_item(Mode::Copy, &source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!target.join("incoming").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("existing")).unwrap(),
+            "destination content"
+        );
+    }
+}

@@ -13,7 +13,13 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Input | Action |
 | --- | --- |
 | Up, Down, Home, End | Move the selection |
-| Click, double-click | Select or open |
+| Click a file | Open it in its desktop-associated application |
+| Click or double-click a folder | Select or open the folder |
+| Alt+1 or click Icons | Show the Nerd Font icon grid |
+| Alt+2 or click Details | Show the file list and columns |
+| F9 or click Info | Toggle the Info sidebar |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, and paste local files across tabs or panes |
+| Esc during a transfer | Stop after the current item finishes |
 | Mouse wheel | Move through the listing |
 | Enter | Open the focused item |
 | Shift+click or Shift+arrow | Extend the selection |
@@ -33,4 +39,6 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | F5 | Refresh the listing |
 | Q or Esc | Quit |
 
-The browser opens with one file pane. F3 shows a second pane when the terminal is wide enough. Wider windows show size, UTC modification date, and Unix permissions, plus an Info sidebar with a short preview for UTF-8 text files. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
+The browser opens with one file pane. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file and folder glyphs.
+
+Local transfers use GNU coreutils and skip destination name conflicts. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.

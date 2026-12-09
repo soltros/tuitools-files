@@ -34,6 +34,9 @@ struct Tab {
     cursor: ListState,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
+    icons: bool,
+    tile_columns: usize,
+    tile_offset: usize,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     show_hidden: bool,
@@ -48,6 +51,9 @@ impl Tab {
             cursor: ListState::default().with_selected(selected),
             selected: selected.into_iter().collect(),
             anchor: selected,
+            icons: false,
+            tile_columns: 1,
+            tile_offset: 0,
             back: Vec::new(),
             forward: Vec::new(),
             show_hidden,
@@ -103,7 +109,10 @@ struct Browser {
     tabs: Vec<Tab>,
     active: usize,
     split: Option<Split>,
+    show_info: bool,
     preview: view::Preview,
+    clipboard: Option<Clipboard>,
+    transfer: Option<Transfer>,
     places: Vec<(&'static str, PathBuf)>,
     location: Option<String>,
     status: Option<String>,
@@ -136,7 +145,10 @@ impl Browser {
             tabs: vec![Tab::new(directory, entries, false)],
             active: 0,
             split: None,
+            show_info: false,
             preview: view::Preview::default(),
+            clipboard: None,
+            transfer: None,
             places,
             location: None,
             status: None,
@@ -219,12 +231,12 @@ impl Browser {
         tab.cursor = ListState::default().with_selected(cursor);
         tab.selected = cursor.into_iter().collect();
         tab.anchor = cursor;
+        tab.tile_offset = 0;
         self.last_click = None;
         self.status = None;
     }
 
-    fn refresh_listing(&mut self, show_hidden: bool) -> io::Result<()> {
-        let tab = &mut self.tabs[self.active];
+    fn refresh_tab(tab: &mut Tab, show_hidden: bool) -> io::Result<()> {
         let entries = Self::read(&tab.directory, show_hidden)?;
         let lookup: HashMap<_, _> = entries
             .iter()
@@ -244,6 +256,11 @@ impl Browser {
         tab.selected = selected;
         tab.anchor = anchor;
         tab.show_hidden = show_hidden;
+        Ok(())
+    }
+
+    fn refresh_listing(&mut self, show_hidden: bool) -> io::Result<()> {
+        Self::refresh_tab(&mut self.tabs[self.active], show_hidden)?;
         self.last_click = None;
         self.status = None;
         Ok(())
@@ -343,6 +360,60 @@ impl Browser {
         self.status = None;
     }
 
+    fn queue_selection(&mut self, mode: Mode) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let paths: Vec<_> = tab
+            .selected
+            .iter()
+            .map(|&index| tab.directory.join(&tab.entries[index].name))
+            .collect();
+        if paths.is_empty() {
+            self.status = Some("Select at least one item first".into());
+            return;
+        }
+        let verb = if mode == Mode::Move { "cut" } else { "copied" };
+        self.status = Some(format!(
+            "{} {verb} to clipboard · Ctrl+V to paste",
+            paths.len()
+        ));
+        self.clipboard = Some(Clipboard { paths, mode });
+    }
+
+    fn paste(&mut self) -> io::Result<()> {
+        if self.transfer.is_some() {
+            return Ok(());
+        }
+        if let Some(clipboard) = &self.clipboard {
+            self.transfer = Some(Transfer::start(
+                clipboard,
+                self.tabs[self.active].directory.clone(),
+            )?);
+            self.status = None;
+        } else {
+            self.status = Some("The file clipboard is empty".into());
+        }
+        Ok(())
+    }
+
+    fn poll_transfer(&mut self) {
+        if let (Some(transfer), Some(clipboard)) = (&mut self.transfer, &mut self.clipboard)
+            && let Some(status) = transfer.poll(clipboard)
+        {
+            self.transfer = None;
+            if clipboard.paths.is_empty() {
+                self.clipboard = None;
+            }
+            for tab in &mut self.tabs {
+                let _ = Self::refresh_tab(tab, tab.show_hidden);
+            }
+            self.last_click = None;
+            self.status = Some(status);
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
         if let Some(location) = &mut self.location {
             match (key.code, key.modifiers) {
@@ -366,9 +437,21 @@ impl Browser {
 
         self.last_click = None;
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q') | KeyCode::Esc, KeyModifiers::NONE)
-            | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
+            (KeyCode::Esc, KeyModifiers::NONE) if self.transfer.is_some() => {
+                if let Some(transfer) = &self.transfer {
+                    transfer.cancel();
+                }
+            }
+            (KeyCode::Char('q') | KeyCode::Esc, KeyModifiers::NONE) => {
+                return Ok(self.transfer.is_none());
+            }
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.queue_selection(Mode::Copy),
+            (KeyCode::Char('x'), KeyModifiers::CONTROL) => self.queue_selection(Mode::Move),
+            (KeyCode::Char('v'), KeyModifiers::CONTROL) => self.paste()?,
+            (KeyCode::Char('1'), KeyModifiers::ALT) => self.tabs[self.active].icons = true,
+            (KeyCode::Char('2'), KeyModifiers::ALT) => self.tabs[self.active].icons = false,
             (KeyCode::F(3), _) => self.toggle_split()?,
+            (KeyCode::F(9), _) => self.show_info = !self.show_info,
             (KeyCode::Tab, KeyModifiers::NONE) if self.split.is_some() => {
                 if let Some(split) = &self.split {
                     self.switch_tab(split.other);
@@ -377,7 +460,7 @@ impl Browser {
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => self.new_tab()?,
             (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
                 if self.tabs.len() == 1 {
-                    return Ok(true);
+                    return Ok(self.transfer.is_none());
                 }
                 let next = self
                     .split
@@ -415,8 +498,22 @@ impl Browser {
             (KeyCode::Left, KeyModifiers::ALT) => self.history(true)?,
             (KeyCode::Right, KeyModifiers::ALT) => self.history(false)?,
             (KeyCode::Up, KeyModifiers::ALT) | (KeyCode::Backspace, _) => self.parent()?,
-            (KeyCode::Up, modifiers) => self.tabs[self.active].move_cursor(-1, modifiers),
-            (KeyCode::Down, modifiers) => self.tabs[self.active].move_cursor(1, modifiers),
+            (KeyCode::Up | KeyCode::Down, modifiers) => {
+                let tab = &mut self.tabs[self.active];
+                let step = if tab.icons {
+                    tab.tile_columns as isize
+                } else {
+                    1
+                };
+                tab.move_cursor(
+                    if key.code == KeyCode::Up { -step } else { step },
+                    modifiers,
+                );
+            }
+            (KeyCode::Left | KeyCode::Right, modifiers) if self.tabs[self.active].icons => {
+                self.tabs[self.active]
+                    .move_cursor(if key.code == KeyCode::Left { -1 } else { 1 }, modifiers);
+            }
             (KeyCode::Home, modifiers) if !self.tabs[self.active].entries.is_empty() => {
                 self.tabs[self.active].select(0, modifiers)
             }
@@ -461,6 +558,13 @@ impl Browser {
                     self.switch_tab(index);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left) if areas.info_button.contains(point) => {
+                self.show_info = !self.show_info;
+            }
+            MouseEventKind::Down(MouseButton::Left) if areas.view_button.contains(point) => {
+                let tab = &mut self.tabs[self.active];
+                tab.icons = !tab.icons;
+            }
             MouseEventKind::Down(MouseButton::Left) if areas.split_button.contains(point) => {
                 self.toggle_split()?;
             }
@@ -483,7 +587,19 @@ impl Browser {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if files.contains(point) => {
-                let index = self.tabs[self.active].cursor.offset() + usize::from(point.y - files.y);
+                let tab = &self.tabs[self.active];
+                let row = usize::from(point.y - files.y);
+                let index = if tab.icons {
+                    let column = usize::from(point.x - files.x) / view::tile_width(files);
+                    if column >= tab.tile_columns
+                        || row / view::TILE_HEIGHT >= view::tile_rows(files)
+                    {
+                        return Ok(());
+                    }
+                    (tab.tile_offset + row / view::TILE_HEIGHT) * tab.tile_columns + column
+                } else {
+                    tab.cursor.offset() + row
+                };
                 if index < self.tabs[self.active].entries.len() {
                     self.tabs[self.active].select(index, mouse.modifiers);
                     let double_click = self.last_click.take().is_some_and(|(previous, time)| {
@@ -491,10 +607,12 @@ impl Browser {
                             && previous == index
                             && time.elapsed() <= Duration::from_millis(450)
                     });
-                    if double_click {
-                        self.open()?;
-                    } else if mouse.modifiers.is_empty() {
-                        self.last_click = Some((index, Instant::now()));
+                    if mouse.modifiers.is_empty() {
+                        if double_click || !self.tabs[self.active].entries[index].directory {
+                            self.open()?;
+                        } else {
+                            self.last_click = Some((index, Instant::now()));
+                        }
                     }
                 }
             }
@@ -504,13 +622,22 @@ impl Browser {
             MouseEventKind::ScrollUp if areas.tabs.contains(point) => {
                 self.switch_tab(self.active.saturating_sub(1));
             }
-            MouseEventKind::ScrollDown if files.contains(point) => {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if files.contains(point) => {
                 self.last_click = None;
-                self.tabs[self.active].move_cursor(3, KeyModifiers::CONTROL);
-            }
-            MouseEventKind::ScrollUp if files.contains(point) => {
-                self.last_click = None;
-                self.tabs[self.active].move_cursor(-3, KeyModifiers::CONTROL);
+                let tab = &mut self.tabs[self.active];
+                let step = if tab.icons {
+                    tab.tile_columns as isize
+                } else {
+                    3
+                };
+                tab.move_cursor(
+                    if mouse.kind == MouseEventKind::ScrollUp {
+                        -step
+                    } else {
+                        step
+                    },
+                    KeyModifiers::CONTROL,
+                );
             }
             _ => {}
         }
@@ -518,12 +645,15 @@ impl Browser {
     }
 }
 
+mod transfer;
 mod view;
+use transfer::{Clipboard, Mode, Transfer};
 use view::{Areas, TAB_WIDTH, draw, visible_tabs};
 
 fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
     loop {
         browser.poll_launches();
+        browser.poll_transfer();
         let mut areas = Areas::default();
         terminal.draw(|frame| areas = draw(frame, browser))?;
         if !event::poll(Duration::from_millis(250))? {

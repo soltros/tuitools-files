@@ -38,6 +38,8 @@ pub(crate) struct Areas {
     pub location: Rect,
     pub toolbar: bool,
     pub split_button: Rect,
+    pub view_button: Rect,
+    pub info_button: Rect,
     pub tabs: Rect,
     pub first_tab: usize,
     pub places: Rect,
@@ -131,11 +133,124 @@ fn permissions(metadata: &fs::Metadata) -> String {
     mode
 }
 
+fn icon(entry: &Entry) -> (&'static str, Color) {
+    if entry.directory {
+        return ("", ACCENT);
+    }
+    if entry
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.is_symlink())
+    {
+        return ("", Color::Magenta);
+    }
+    let extension = std::path::Path::new(&entry.name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    match extension.to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => ("", Color::Magenta),
+        "mp3" | "flac" | "wav" | "ogg" | "opus" => ("", Color::Magenta),
+        "mp4" | "mkv" | "webm" | "mov" => ("", Color::Magenta),
+        "zip" | "tar" | "gz" | "xz" | "7z" | "zst" => ("", Color::Yellow),
+        "pdf" => ("", Color::Red),
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "sh" => ("", ACCENT),
+        "md" | "txt" | "log" => ("", Color::Reset),
+        _ => ("", Color::Reset),
+    }
+}
+
+pub(crate) const TILE_HEIGHT: usize = 3;
+fn tile_columns(area: Rect) -> usize {
+    (usize::from(area.width) / 18).max(1)
+}
+
+pub(crate) fn tile_width(area: Rect) -> usize {
+    (usize::from(area.width) / tile_columns(area)).max(1)
+}
+
+pub(crate) fn tile_rows(area: Rect) -> usize {
+    (usize::from(area.height) / TILE_HEIGHT).max(1)
+}
+
+fn draw_tiles(frame: &mut Frame, rows: Rect, tab: &mut Tab, active: bool) {
+    let columns = tile_columns(rows);
+    tab.tile_columns = columns;
+    let visible_rows = tile_rows(rows);
+    let active_row = tab.cursor.selected().unwrap_or(0) / columns;
+    tab.tile_offset = tab
+        .tile_offset
+        .clamp(active_row.saturating_sub(visible_rows - 1), active_row);
+    let cell_width = tile_width(rows);
+    let start = tab.tile_offset * columns;
+    for (slot, entry) in tab
+        .entries
+        .iter()
+        .skip(start)
+        .take(visible_rows * columns)
+        .enumerate()
+    {
+        let index = start + slot;
+        let x = rows.x + (slot % columns * cell_width) as u16;
+        let y = rows.y + (slot / columns * TILE_HEIGHT) as u16;
+        let area = Rect::new(
+            x,
+            y,
+            (cell_width as u16).min(rows.right() - x),
+            rows.bottom().saturating_sub(y).min(2),
+        );
+        let (glyph, color) = icon(entry);
+        let focused = tab.cursor.selected() == Some(index) && active;
+        let selected = tab.selected.contains(&index);
+        let style = if focused {
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else if selected {
+            Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default()
+        };
+        let glyph_style = if focused { style } else { style.fg(color) };
+        let name = display_name(entry);
+        let width = usize::from(area.width.saturating_sub(1));
+        let label = if name.width() > width && width > 0 {
+            format!("{}…", field(&name, width - 1).trim_end())
+        } else {
+            name
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(glyph, glyph_style),
+                Line::styled(label, style),
+            ])
+            .centered()
+            .style(style),
+            area,
+        );
+    }
+}
+
 fn draw_pane(frame: &mut Frame, outer: Rect, tab: &mut Tab, index: usize, active: bool) -> Pane {
     let title = format!(" {} ", display_path(tab));
     let block = panel(title, active);
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
+    if tab.icons {
+        if tab.entries.is_empty() {
+            frame.render_widget(Paragraph::new(" Empty folder"), inner);
+        } else if !inner.is_empty() {
+            draw_tiles(frame, inner, tab, active);
+        }
+        return Pane {
+            outer,
+            rows: inner,
+            tab: index,
+        };
+    }
     let [header, divider, rows] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -173,17 +288,13 @@ fn draw_pane(frame: &mut Frame, outer: Rect, tab: &mut Tab, index: usize, active
                 ' '
             };
             let suffix = if entry.directory { "/" } else { "" };
-            let label = format!("{marker} {}{suffix}", display_name(entry));
+            let (glyph, color) = icon(entry);
+            let label = format!("{marker} {glyph} {}{suffix}", display_name(entry));
             let date = entry.metadata.as_ref().map_or_else(|| "—".into(), modified);
             let mode = entry
                 .metadata
                 .as_ref()
                 .map_or_else(|| "—".into(), permissions);
-            let color = if entry.directory {
-                ACCENT
-            } else {
-                Color::Reset
-            };
             ListItem::new(columns(&label, &size(entry), &date, &mode))
                 .style(Style::default().fg(color))
         });
@@ -334,7 +445,7 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
     } else {
         0
     };
-    let info_width = if body.width >= if split.is_some() { 160 } else { 104 } {
+    let info_width = if browser.show_info && body.width >= if split.is_some() { 160 } else { 104 } {
         26
     } else {
         0
@@ -361,13 +472,33 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             frame.set_cursor_position((location.x + (width - offset), location.y));
         }
     } else {
-        areas.toolbar = location.width >= 68;
+        areas.toolbar = location.width >= 90;
         let path = display_path(&browser.tabs[active]);
         let mut toolbar = Vec::new();
         let mut location = location;
         if areas.toolbar {
             areas.split_button = Rect::new(location.right() - 13, location.y, 13, location.height);
-            location.width -= 13;
+            areas.info_button = Rect::new(location.right() - 24, location.y, 11, location.height);
+            areas.view_button = Rect::new(location.right() - 36, location.y, 12, location.height);
+            location.width -= 36;
+            let view_label = if browser.tabs[active].icons {
+                "[ Details ]"
+            } else {
+                "[ Icons ]"
+            };
+            frame.render_widget(
+                Paragraph::new(view_label).style(Style::default().fg(ACCENT)),
+                areas.view_button,
+            );
+            let info_label = if browser.show_info {
+                "[ −Info ]"
+            } else {
+                "[ Info ]"
+            };
+            frame.render_widget(
+                Paragraph::new(info_label).style(Style::default().fg(ACCENT)),
+                areas.info_button,
+            );
             let split_text = if browser.split.is_some() {
                 "[ F3 Single ]"
             } else {
@@ -438,7 +569,17 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
             } else {
                 Style::default()
             };
-            ListItem::new(format!("{marker} {}", place.0)).style(style)
+            let glyph = match place.0 {
+                "Home" => "",
+                "Desktop" => "",
+                "Downloads" => "",
+                "Music" => "",
+                "Pictures" => "",
+                "Videos" => "",
+                "File System" => "",
+                _ => "",
+            };
+            ListItem::new(format!("{marker} {glyph} {}", place.0)).style(style)
         });
         frame.render_widget(List::new(items).block(block), sidebar);
     }
@@ -480,7 +621,14 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
         tab.entries.len(),
         tab.selected.len()
     );
-    let message = browser.status.as_deref().unwrap_or(&summary);
+    let progress = browser
+        .transfer
+        .as_ref()
+        .map(|transfer| transfer.progress());
+    let message = progress
+        .as_deref()
+        .or(browser.status.as_deref())
+        .unwrap_or(&summary);
     frame.render_widget(
         Paragraph::new(message).style(Style::default().fg(MUTED)),
         status,
@@ -497,7 +645,7 @@ pub(crate) fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
         [
             ("F3", " Split "),
             ("Ctrl+L", " Location "),
-            ("Ctrl+T", " New tab "),
+            ("F9", " Info "),
             ("Q", " Quit "),
         ]
     };
@@ -552,5 +700,31 @@ mod tests {
             .unwrap();
         assert_eq!(areas.panes[0].unwrap().tab, 1);
         assert!(areas.panes[1].is_none());
+    }
+    #[test]
+    fn icon_grid_and_info_are_opt_in() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("Documents")).unwrap();
+        let mut browser = Browser::new(directory.path().to_owned()).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut areas = Areas::default();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser))
+            .unwrap();
+        let details = areas.panes[0].unwrap().rows;
+
+        browser.tabs[0].icons = true;
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser))
+            .unwrap();
+        let tiles = areas.panes[0].unwrap().rows;
+        assert_eq!(details.y - tiles.y, 2);
+        assert!(browser.tabs[0].tile_columns > 1);
+
+        browser.show_info = true;
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser))
+            .unwrap();
+        assert!(areas.panes[0].unwrap().rows.width < tiles.width);
     }
 }
