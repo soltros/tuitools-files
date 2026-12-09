@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeSet, HashMap},
     env,
     ffi::OsString,
     fs,
@@ -31,7 +32,9 @@ struct Entry {
 struct Tab {
     directory: PathBuf,
     entries: Vec<Entry>,
-    selection: ListState,
+    cursor: ListState,
+    selected: BTreeSet<usize>,
+    anchor: Option<usize>,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     show_hidden: bool,
@@ -43,10 +46,43 @@ impl Tab {
         Self {
             directory,
             entries,
-            selection: ListState::default().with_selected(selected),
+            cursor: ListState::default().with_selected(selected),
+            selected: selected.into_iter().collect(),
+            anchor: selected,
             back: Vec::new(),
             forward: Vec::new(),
             show_hidden,
+        }
+    }
+
+    fn select(&mut self, index: usize, modifiers: KeyModifiers) {
+        let previous = self.cursor.selected();
+        self.cursor.select(Some(index));
+        if modifiers.contains(KeyModifiers::SHIFT) {
+            let anchor = *self.anchor.get_or_insert(previous.unwrap_or(index));
+            self.selected = (anchor.min(index)..=anchor.max(index)).collect();
+        } else if modifiers.contains(KeyModifiers::CONTROL) {
+            if !self.selected.remove(&index) {
+                self.selected.insert(index);
+            }
+            self.anchor = Some(index);
+        } else {
+            self.selected.clear();
+            self.selected.insert(index);
+            self.anchor = Some(index);
+        }
+    }
+
+    fn move_cursor(&mut self, delta: isize, modifiers: KeyModifiers) {
+        if let Some(index) = self.cursor.selected() {
+            let next = index
+                .saturating_add_signed(delta)
+                .min(self.entries.len() - 1);
+            if modifiers == KeyModifiers::CONTROL {
+                self.cursor.select(Some(next));
+            } else {
+                self.select(next, modifiers);
+            }
         }
     }
 
@@ -139,22 +175,42 @@ impl Browser {
         Ok(entries)
     }
 
-    fn set_entries(&mut self, entries: Vec<Entry>, preferred: Option<&OsString>) {
-        let selected = preferred
+    fn replace_listing(&mut self, entries: Vec<Entry>, preferred: Option<&OsString>) {
+        let cursor = preferred
             .and_then(|name| entries.iter().position(|entry| &entry.name == name))
             .or_else(|| (!entries.is_empty()).then_some(0));
-        self.tabs[self.active].entries = entries;
-        self.tabs[self.active].selection = ListState::default().with_selected(selected);
+        let tab = &mut self.tabs[self.active];
+        tab.entries = entries;
+        tab.cursor = ListState::default().with_selected(cursor);
+        tab.selected = cursor.into_iter().collect();
+        tab.anchor = cursor;
         self.last_click = None;
         self.status = None;
     }
 
-    fn reload(&mut self, preferred: Option<&OsString>) -> io::Result<()> {
-        let entries = Self::read(
-            &self.tabs[self.active].directory,
-            self.tabs[self.active].show_hidden,
-        )?;
-        self.set_entries(entries, preferred);
+    fn refresh_listing(&mut self, show_hidden: bool) -> io::Result<()> {
+        let tab = &mut self.tabs[self.active];
+        let entries = Self::read(&tab.directory, show_hidden)?;
+        let lookup: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (&entry.name, index))
+            .collect();
+        let remap = |index: usize| lookup.get(&tab.entries[index].name).copied();
+        let cursor = tab
+            .cursor
+            .selected()
+            .and_then(remap)
+            .or_else(|| (!entries.is_empty()).then_some(0));
+        let anchor = tab.anchor.and_then(remap).or(cursor);
+        let selected = tab.selected.iter().copied().filter_map(remap).collect();
+        tab.entries = entries;
+        tab.cursor.select(cursor);
+        tab.selected = selected;
+        tab.anchor = anchor;
+        tab.show_hidden = show_hidden;
+        self.last_click = None;
+        self.status = None;
         Ok(())
     }
 
@@ -166,7 +222,7 @@ impl Browser {
             .ok()
             .and_then(|relative| relative.components().next())
             .map(|component| component.as_os_str().to_os_string());
-        self.set_entries(entries, preferred.as_ref());
+        self.replace_listing(entries, preferred.as_ref());
         Ok(previous)
     }
 
@@ -207,7 +263,7 @@ impl Browser {
 
     fn open(&mut self) -> io::Result<()> {
         if let Some(entry) = self.tabs[self.active]
-            .selection
+            .cursor
             .selected()
             .and_then(|index| self.tabs[self.active].entries.get(index))
         {
@@ -295,50 +351,36 @@ impl Browser {
                 self.switch_tab(self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1));
             }
             (KeyCode::Char('l'), KeyModifiers::CONTROL) => self.edit_location(),
+            (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+                let tab = &mut self.tabs[self.active];
+                tab.selected = (0..tab.entries.len()).collect();
+            }
+            (KeyCode::Char(' '), KeyModifiers::CONTROL) => {
+                let tab = &mut self.tabs[self.active];
+                if let Some(index) = tab.cursor.selected() {
+                    tab.select(index, KeyModifiers::CONTROL);
+                }
+            }
             (KeyCode::Char('h'), KeyModifiers::CONTROL) => {
-                let selected = self.tabs[self.active]
-                    .selection
-                    .selected()
-                    .map(|index| self.tabs[self.active].entries[index].name.clone());
-                let entries = Self::read(
-                    &self.tabs[self.active].directory,
-                    !self.tabs[self.active].show_hidden,
-                )?;
-                self.tabs[self.active].show_hidden = !self.tabs[self.active].show_hidden;
-                self.set_entries(entries, selected.as_ref());
+                self.refresh_listing(!self.tabs[self.active].show_hidden)?;
             }
-            (KeyCode::F(5), _) => {
-                let selected = self.tabs[self.active]
-                    .selection
-                    .selected()
-                    .map(|index| self.tabs[self.active].entries[index].name.clone());
-                self.reload(selected.as_ref())?;
-            }
+            (KeyCode::F(5), _) => self.refresh_listing(self.tabs[self.active].show_hidden)?,
             (KeyCode::Left, KeyModifiers::ALT) => self.history(true)?,
             (KeyCode::Right, KeyModifiers::ALT) => self.history(false)?,
             (KeyCode::Up, KeyModifiers::ALT) | (KeyCode::Backspace, _) => self.parent()?,
-            (KeyCode::Up, _) => self.move_selection(-1),
-            (KeyCode::Down, _) => self.move_selection(1),
-            (KeyCode::Home, _) if !self.tabs[self.active].entries.is_empty() => {
-                self.tabs[self.active].selection.select(Some(0))
+            (KeyCode::Up, modifiers) => self.tabs[self.active].move_cursor(-1, modifiers),
+            (KeyCode::Down, modifiers) => self.tabs[self.active].move_cursor(1, modifiers),
+            (KeyCode::Home, modifiers) if !self.tabs[self.active].entries.is_empty() => {
+                self.tabs[self.active].select(0, modifiers)
             }
-            (KeyCode::End, _) if !self.tabs[self.active].entries.is_empty() => {
+            (KeyCode::End, modifiers) if !self.tabs[self.active].entries.is_empty() => {
                 let tab = &mut self.tabs[self.active];
-                tab.selection.select(Some(tab.entries.len() - 1));
+                tab.select(tab.entries.len() - 1, modifiers);
             }
             (KeyCode::Enter, _) => self.open()?,
             _ => {}
         }
         Ok(false)
-    }
-
-    fn move_selection(&mut self, delta: isize) {
-        if let Some(index) = self.tabs[self.active].selection.selected() {
-            let next = index
-                .saturating_add_signed(delta)
-                .min(self.tabs[self.active].entries.len() - 1);
-            self.tabs[self.active].selection.select(Some(next));
-        }
     }
 
     fn mouse(&mut self, mouse: MouseEvent, areas: Areas) -> io::Result<()> {
@@ -363,16 +405,18 @@ impl Browser {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if areas.files.contains(point) => {
-                let index = self.tabs[self.active].selection.offset()
-                    + usize::from(point.y - areas.files.y);
+                let index =
+                    self.tabs[self.active].cursor.offset() + usize::from(point.y - areas.files.y);
                 if index < self.tabs[self.active].entries.len() {
-                    self.tabs[self.active].selection.select(Some(index));
+                    self.tabs[self.active].select(index, mouse.modifiers);
                     let double_click = self.last_click.take().is_some_and(|(previous, time)| {
-                        previous == index && time.elapsed() <= Duration::from_millis(450)
+                        mouse.modifiers.is_empty()
+                            && previous == index
+                            && time.elapsed() <= Duration::from_millis(450)
                     });
                     if double_click {
                         self.open()?;
-                    } else {
+                    } else if mouse.modifiers.is_empty() {
                         self.last_click = Some((index, Instant::now()));
                     }
                 }
@@ -385,11 +429,11 @@ impl Browser {
             }
             MouseEventKind::ScrollDown if areas.files.contains(point) => {
                 self.last_click = None;
-                self.move_selection(3);
+                self.tabs[self.active].move_cursor(3, KeyModifiers::CONTROL);
             }
             MouseEventKind::ScrollUp if areas.files.contains(point) => {
                 self.last_click = None;
-                self.move_selection(-3);
+                self.tabs[self.active].move_cursor(-3, KeyModifiers::CONTROL);
             }
             _ => {}
         }
@@ -490,29 +534,37 @@ fn draw(frame: &mut Frame, browser: &mut Browser) -> Areas {
     if tab.entries.is_empty() {
         frame.render_widget(Paragraph::new("Empty folder").block(files_block), file_area);
     } else {
-        let items = tab.entries.iter().map(|entry| {
+        let items = tab.entries.iter().enumerate().map(|(index, entry)| {
             let mut label = entry.name.to_string_lossy().replace(char::is_control, "�");
             if entry.directory {
                 label.push('/');
             }
-            ListItem::new(label)
+            let marker = if tab.selected.contains(&index) {
+                "* "
+            } else {
+                "  "
+            };
+            ListItem::new(format!("{marker}{label}"))
         });
         frame.render_stateful_widget(
             List::new(items)
                 .block(files_block)
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
             file_area,
-            &mut tab.selection,
+            &mut tab.cursor,
         );
     }
 
     let help = if browser.location.is_some() {
-        "Enter Go   Esc Cancel   Ctrl+U Clear"
+        "Enter Go   Esc Cancel   Ctrl+U Clear".to_owned()
     } else {
-        "Enter Open   Alt+↑ Parent   Ctrl+L Location   Ctrl+T New tab   Q Quit"
+        format!(
+            "{} selected   Enter Open   Ctrl+L Location   Ctrl+T New tab   Q Quit",
+            tab.selected.len()
+        )
     };
     frame.render_widget(
-        Paragraph::new(browser.status.as_deref().unwrap_or(help)),
+        Paragraph::new(browser.status.as_deref().unwrap_or(&help)),
         footer,
     );
     areas
@@ -562,4 +614,42 @@ fn main() -> io::Result<()> {
     let mouse_cleanup = execute!(stdout(), DisableMouseCapture);
     let terminal_cleanup = ratatui::try_restore();
     result.and(mouse_cleanup).and(terminal_cleanup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_selection_keeps_its_anchor_when_reversed() {
+        let mut tab = test_tab();
+        tab.select(2, KeyModifiers::NONE);
+        tab.move_cursor(2, KeyModifiers::SHIFT);
+        assert_eq!(tab.selected, BTreeSet::from([2, 3, 4]));
+        tab.move_cursor(-3, KeyModifiers::SHIFT);
+        assert_eq!(tab.selected, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn cursor_and_discontiguous_selection_can_move_independently() {
+        let mut tab = test_tab();
+        tab.move_cursor(3, KeyModifiers::CONTROL);
+        assert_eq!(tab.cursor.selected(), Some(3));
+        assert_eq!(tab.selected, BTreeSet::from([0]));
+        tab.select(3, KeyModifiers::CONTROL);
+        assert_eq!(tab.selected, BTreeSet::from([0, 3]));
+        tab.select(3, KeyModifiers::CONTROL);
+        assert_eq!(tab.selected, BTreeSet::from([0]));
+        assert_eq!(tab.cursor.selected(), Some(3));
+    }
+
+    fn test_tab() -> Tab {
+        let entries = (0..5)
+            .map(|index| Entry {
+                name: index.to_string().into(),
+                directory: false,
+            })
+            .collect();
+        Tab::new(PathBuf::from("/"), entries, false)
+    }
 }

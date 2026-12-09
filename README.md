@@ -15,7 +15,10 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Up, Down, Home, End | Move the selection |
 | Click, double-click | Select or open |
 | Mouse wheel | Move through the listing |
-| Enter | Open the selection |
+| Enter | Open the focused item |
+| Shift+click or Shift+arrow | Extend the selection |
+| Ctrl+click or Ctrl+Space | Toggle an item in the selection |
+| Ctrl+A | Select everything in the listing |
 | Alt+Up or Backspace | Open the parent folder |
 | Alt+Left, Alt+Right | Go back or forward |
 | Ctrl+L or click the location bar | Edit the location |
@@ -28,4 +31,4 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | F5 | Refresh the listing |
 | Q or Esc | Quit |
 
-The current build is a single-pane local browser with a Places sidebar and independent tab history. Upcoming work includes multi-selection and file operations, GIO/GVfs networking, an embedded F4 shell, and default file-manager integration.
+The current build is a single-pane local browser with a Places sidebar and independent tab history. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
