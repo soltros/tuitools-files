@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     env,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs,
     io::{self, stdout},
     os::unix::process::CommandExt,
@@ -184,6 +184,7 @@ enum InputAction {
     Location,
     NewFolder,
     Search,
+    SelectPattern,
     Rename(OsString),
 }
 
@@ -198,6 +199,7 @@ impl Input {
             InputAction::Location => "Location",
             InputAction::NewFolder => "New folder",
             InputAction::Search => "Search filenames",
+            InputAction::SelectPattern => "Select by pattern (* or ?)",
             InputAction::Rename(_) => "Rename",
         }
     }
@@ -826,6 +828,47 @@ impl Browser {
         self.status = None;
     }
 
+    fn select_pattern(&mut self, pattern: &str) -> io::Result<()> {
+        use gio::glib::ffi;
+
+        if pattern.is_empty() {
+            return Ok(());
+        }
+        let pattern = CString::new(pattern).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Pattern contains a null character",
+            )
+        })?;
+        let tab = &mut self.tabs[self.active];
+        // GLib copies the pattern. Each candidate is a null-terminated UTF-8 display name.
+        let spec = unsafe { ffi::g_pattern_spec_new(pattern.as_ptr()) };
+        tab.selected = tab
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let name = if tab.search.is_some() {
+                    Path::new(&entry.name).file_name().unwrap_or(&entry.name)
+                } else {
+                    &entry.name
+                };
+                let name = CString::new(name.to_string_lossy().as_bytes()).ok()?;
+                let matches = unsafe { ffi::g_pattern_match_string(spec, name.as_ptr()) != 0 };
+                matches.then_some(index)
+            })
+            .collect();
+        // The matcher is local to this call and no references to it escape.
+        unsafe { ffi::g_pattern_spec_free(spec) };
+        if let Some(first) = tab.selected.first().copied() {
+            tab.cursor.select(Some(first));
+            tab.anchor = Some(first);
+        } else {
+            self.status = Some("No items matched the pattern".into());
+        }
+        Ok(())
+    }
+
     fn start_rename(&mut self) {
         let tab = &self.tabs[self.active];
         if tab.selected.len() != 1 {
@@ -897,6 +940,9 @@ impl Browser {
             }
             return Ok(());
         }
+        if matches!(input.action, InputAction::SelectPattern) {
+            return self.select_pattern(&input.text);
+        }
         let name = &input.text;
         if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains('/') {
             return Err(io::Error::new(
@@ -905,7 +951,9 @@ impl Browser {
             ));
         }
         match &input.action {
-            InputAction::Location | InputAction::Search => unreachable!(),
+            InputAction::Location | InputAction::Search | InputAction::SelectPattern => {
+                unreachable!()
+            }
             InputAction::NewFolder => fs::create_dir(tab.directory.join(name))?,
             InputAction::Rename(original) => {
                 let source = tab.directory.join(original);
@@ -1581,6 +1629,9 @@ impl Browser {
             }
 
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => self.edit_search(),
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                self.start_input(InputAction::SelectPattern, String::new());
+            }
             (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
                 let tab = &mut self.tabs[self.active];
                 tab.selected = (0..tab.entries.len()).collect();
@@ -2106,6 +2157,35 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_pattern_replaces_the_selection_via_keyboard() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "貝.pdf", "猫.pdf", "two.pdf", "z.PDF"] {
+            fs::write(directory.path().join(name), "").unwrap();
+        }
+        let mut browser = Browser::new(directory.path().to_path_buf()).unwrap();
+        wait_for_listing(&mut browser);
+        browser
+            .key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .unwrap();
+        for ch in "?.pdf".chars() {
+            browser
+                .key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .unwrap();
+        }
+        browser
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        let tab = &browser.tabs[0];
+        let selected: Vec<_> = tab
+            .selected
+            .iter()
+            .map(|&i| tab.entries[i].name.as_os_str())
+            .collect();
+        assert_eq!(selected, [OsStr::new("猫.pdf"), OsStr::new("貝.pdf")]);
+        assert_eq!(tab.cursor.selected(), tab.selected.first().copied());
+    }
 
     #[test]
     fn startup_reveals_only_requested_items_including_dotfiles() {

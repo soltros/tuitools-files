@@ -46,6 +46,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Shift+click or Shift+arrow | Extend the selection |
 | Ctrl+click or Ctrl+Space | Toggle an item in the selection |
 | Ctrl+A | Select everything in the listing |
+| Ctrl+S or Edit → Select by Pattern | Select visible items by a case-sensitive filename pattern such as `*.pdf` or `photo?.jpg` |
 | Alt+Up or Backspace | Open the parent folder |
 | Alt+Left, Alt+Right | Go back or forward |
 | Click a parent segment in the location bar | Open that folder |\n| Ctrl+L or click the current folder name in the location bar | Edit the location |

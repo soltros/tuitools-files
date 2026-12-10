@@ -91,6 +91,7 @@ const EDIT_ITEMS: &[Item] = &[
     key("Copy", "Ctrl+C", Char('c'), CTRL),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
     key("Select all", "Ctrl+A", Char('a'), CTRL),
+    key("Select by Pattern…", "Ctrl+S", Char('s'), CTRL),
     key("Rename", "F2", F(2), NONE),
     key("Move to Trash", "Delete", Delete, NONE),
     key("Restore from Trash", "R", Char('r'), NONE),
