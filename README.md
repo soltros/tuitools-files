@@ -20,6 +20,7 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | --- | --- |
 | Up, Down, Home, End | Move the selection |
 | Click a file | Open it in its desktop-associated application |
+| File → Open With, or right-click a file → Open With | Choose a registered desktop app for the focused file |
 | Click or double-click a folder | Select or open the folder |
 | Alt+1 or View → Icons | Show the Nerd Font icon grid |
 | Alt+2 or View → Details | Show the file list and columns |

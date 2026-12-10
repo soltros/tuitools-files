@@ -199,6 +199,7 @@ struct Browser {
     split: Option<Split>,
     show_info: bool,
     menu: Option<menu::Open>,
+    open_with: Option<open_with::Picker>,
     shell_focused: bool,
     preview: view::Preview,
     clipboard: Option<Clipboard>,
@@ -250,6 +251,7 @@ impl Browser {
             split: None,
             show_info: false,
             menu: None,
+            open_with: None,
             shell_focused: false,
             preview: view::Preview::default(),
             clipboard: None,
@@ -1161,6 +1163,7 @@ impl Browser {
             if devices::contains(root, &tab.location()) {
                 if index == self.active {
                     self.input = None;
+                    self.open_with = None;
                     self.shell_focused = false;
                     self.last_click = None;
                 }
@@ -1228,6 +1231,51 @@ impl Browser {
         self.menu = Some(open);
     }
 
+    fn choose_application(&mut self) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        let Some(entry) = tab
+            .cursor
+            .selected()
+            .and_then(|index| tab.entries.get(index))
+        else {
+            return Ok(());
+        };
+        if tab.trash || tab.listing.is_some() || entry.directory {
+            self.status = Some("Focus a file to choose an application".into());
+            return Ok(());
+        }
+        let location = entry.remote_uri.as_ref().map_or_else(
+            || Location::Local(tab.directory.join(&entry.name)),
+            |uri| Location::Remote(uri.clone()),
+        );
+        let title = entry.name.to_string_lossy().replace(char::is_control, "�");
+        self.open_with = Some(open_with::Picker::start(location, title)?);
+        self.shell_focused = false;
+        self.status = None;
+        Ok(())
+    }
+
+    fn poll_open_with(&mut self) -> bool {
+        let Some(picker) = &mut self.open_with else {
+            return false;
+        };
+        match picker.poll() {
+            Some(open_with::Update::Apps(names)) => {
+                picker.names = names;
+                true
+            }
+            Some(open_with::Update::Finished(result)) => {
+                self.open_with = None;
+                self.status = Some(match result {
+                    Ok(message) => message,
+                    Err(error) => format!("Open With: {error}").replace(char::is_control, "�"),
+                });
+                true
+            }
+            None => false,
+        }
+    }
+
     fn menu_command(&mut self, command: menu::Command) -> io::Result<bool> {
         if matches!(command, menu::Command::Text) {
             return Ok(false);
@@ -1246,6 +1294,7 @@ impl Browser {
             menu::Command::Trash => self.open_trash()?,
             menu::Command::Shortcuts => self.menu = Some(menu::Open::new(menu::Menu::Shortcuts)),
             menu::Command::ShowInfo => self.show_info = true,
+            menu::Command::OpenWith => self.choose_application()?,
             menu::Command::Text => {}
         }
         Ok(false)
@@ -1290,6 +1339,19 @@ impl Browser {
                 self.status = Some("Connection cancelled".into());
             } else if prompt.handle(key) {
                 self.tabs[self.active].mount_prompt = None;
+            }
+            return Ok(false);
+        }
+
+        if let Some(picker) = &mut self.open_with {
+            match key.code {
+                KeyCode::Esc => self.open_with = None,
+                KeyCode::Up => picker.move_selection(-1),
+                KeyCode::Down => picker.move_selection(1),
+                KeyCode::PageUp => picker.move_selection(-8),
+                KeyCode::PageDown => picker.move_selection(8),
+                KeyCode::Enter => picker.choose(picker.selection)?,
+                _ => {}
             }
             return Ok(false);
         }
@@ -1502,6 +1564,25 @@ impl Browser {
         }
 
         let point = Position::new(mouse.column, mouse.row);
+        if let Some(picker) = &mut self.open_with {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) if areas.app_items.contains(point) => {
+                    let index = areas.app_first + usize::from(point.y - areas.app_items.y);
+                    picker.choose(index)?;
+                }
+                MouseEventKind::Down(MouseButton::Left) if !areas.app_dialog.contains(point) => {
+                    self.open_with = None;
+                }
+                MouseEventKind::ScrollUp if areas.app_dialog.contains(point) => {
+                    picker.move_selection(-3)
+                }
+                MouseEventKind::ScrollDown if areas.app_dialog.contains(point) => {
+                    picker.move_selection(3)
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             if let Some((menu, _)) = areas
                 .menu_buttons
@@ -1666,6 +1747,7 @@ mod kitty_graphics;
 mod listing;
 mod menu;
 mod mount;
+mod open_with;
 mod remote;
 mod remote_transfer;
 mod search;
@@ -1691,6 +1773,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         dirty |= browser.poll_searches();
         dirty |= browser.poll_directories();
         dirty |= browser.poll_devices();
+        dirty |= browser.poll_open_with();
         dirty |= browser.preview.poll();
         for tab in &mut browser.tabs {
             if let Some(shell) = &mut tab.shell {
@@ -1738,6 +1821,10 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
                 || font_request.is_some()
                 || browser.preview.pending()
                 || browser.device_busy
+                || browser
+                    .open_with
+                    .as_ref()
+                    .is_some_and(|picker| picker.names.is_empty() || picker.launching)
                 || (browser.tabs[browser.active].shell_visible
                     && browser.tabs[browser.active]
                         .shell

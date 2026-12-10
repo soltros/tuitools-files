@@ -51,6 +51,9 @@ pub(crate) struct Areas {
     pub menu_buttons: Vec<(crate::menu::Menu, Rect)>,
     pub menu_items: Rect,
     pub menu_first: usize,
+    pub app_dialog: Rect,
+    pub app_items: Rect,
+    pub app_first: usize,
     pub navigation: [Rect; 3],
     pub search_button: Rect,
     pub restore_button: Rect,
@@ -1127,6 +1130,11 @@ pub(crate) fn draw(
         return areas;
     }
 
+    if let Some(picker) = &browser.open_with {
+        draw_open_with(frame, body, picker, &mut areas);
+        return areas;
+    }
+
     if sidebar_width > 0 {
         draw_sidebar(frame, sidebar, browser, &mut areas);
     }
@@ -1225,6 +1233,73 @@ pub(crate) fn draw(
         }
     }
     areas
+}
+
+fn draw_open_with(
+    frame: &mut Frame,
+    area: Rect,
+    picker: &crate::open_with::Picker,
+    areas: &mut Areas,
+) {
+    let width = area.width.min(62);
+    let height = area
+        .height
+        .min((picker.names.len().clamp(3, 12) + 4) as u16);
+    let dialog = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::bordered()
+        .title(" Open With ")
+        .style(Style::default().bg(TOOLBAR).fg(TEXT))
+        .border_style(Style::default().fg(ACCENT));
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+    let [heading, items, help] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    frame.render_widget(
+        Paragraph::new(picker.title.as_str()).style(Style::default().fg(ACCENT)),
+        heading,
+    );
+    areas.app_dialog = dialog;
+    areas.app_items = items;
+    frame.render_widget(
+        Paragraph::new(if picker.launching {
+            "Opening…"
+        } else {
+            "↑ ↓ Choose  ·  Click or Enter Open  ·  Esc Cancel"
+        })
+        .style(Style::default().fg(MUTED)),
+        help,
+    );
+    if picker.names.is_empty() {
+        frame.render_widget(Paragraph::new("Finding desktop applications…"), items);
+        return;
+    }
+    let visible = usize::from(items.height);
+    let start = picker.selection.saturating_add(1).saturating_sub(visible);
+    areas.app_first = start;
+    let rows = picker
+        .names
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(index, name)| {
+            let style = if index == picker.selection {
+                Style::default().fg(Color::Black).bg(ACCENT)
+            } else {
+                Style::default().fg(TEXT).bg(TOOLBAR)
+            };
+            ListItem::new(name.as_str()).style(style)
+        });
+    frame.render_widget(List::new(rows), items);
 }
 
 fn draw_mount_prompt(frame: &mut Frame, body: Rect, prompt: &crate::mount::Prompt) {
@@ -1419,7 +1494,7 @@ mod tests {
                 MouseEvent {
                     kind: MouseEventKind::Down(MouseButton::Left),
                     column: areas.menu_items.x + 1,
-                    row: areas.menu_items.y + 2,
+                    row: areas.menu_items.y + 3,
                     modifiers: KeyModifiers::NONE,
                 },
                 &areas,

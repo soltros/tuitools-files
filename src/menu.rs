@@ -32,6 +32,7 @@ pub(crate) enum Command {
     Shortcuts,
     Text,
     ShowInfo,
+    OpenWith,
 }
 
 pub(crate) struct Item {
@@ -80,6 +81,7 @@ const FILE_ITEMS: &[Item] = &[
     key("Open", "Enter", Enter, NONE),
     key("New tab", "Ctrl+T", Char('t'), CTRL),
     key("New folder", "F7", F(7), NONE),
+    item("Open With…", "", Command::OpenWith),
     key("Close tab", "Ctrl+W", Char('w'), CTRL),
     key("Quit", "Q", Char('q'), NONE),
 ];
@@ -132,6 +134,7 @@ const SHORTCUTS_ITEMS: &[Item] = &[
 
 const LOCAL_ITEM: &[Item] = &[
     key("Open", "Enter", Enter, NONE),
+    item("Open With…", "", Command::OpenWith),
     key("Cut", "Ctrl+X", Char('x'), CTRL),
     key("Copy", "Ctrl+C", Char('c'), CTRL),
     key("Rename", "F2", F(2), NONE),
@@ -141,6 +144,7 @@ const LOCAL_ITEM: &[Item] = &[
 
 const REMOTE_ITEM: &[Item] = &[
     key("Open", "Enter", Enter, NONE),
+    item("Open With…", "", Command::OpenWith),
     key("Cut", "Ctrl+X", Char('x'), CTRL),
     key("Copy", "Ctrl+C", Char('c'), CTRL),
     item("Show Info", "", Command::ShowInfo),
