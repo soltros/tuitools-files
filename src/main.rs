@@ -1702,7 +1702,17 @@ impl Browser {
                     Some(0) => self.history(true)?,
                     Some(1) => self.parent()?,
                     Some(2) => self.history(false)?,
-                    _ if areas.address.contains(point) => self.edit_location(),
+                    _ if areas.address.contains(point) => {
+                        if let Some((_, location)) = areas
+                            .breadcrumbs
+                            .iter()
+                            .find(|(area, _)| area.contains(point))
+                        {
+                            self.request_directory(location.clone(), listing::Action::Navigate)?;
+                        } else {
+                            self.edit_location();
+                        }
+                    }
                     _ => {}
                 }
             }

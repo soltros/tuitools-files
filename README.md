@@ -47,7 +47,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Ctrl+A | Select everything in the listing |
 | Alt+Up or Backspace | Open the parent folder |
 | Alt+Left, Alt+Right | Go back or forward |
-| Ctrl+L or click the location bar | Edit the location |
+| Click a parent segment in the location bar | Open that folder |\n| Ctrl+L or click the current folder name in the location bar | Edit the location |
 | Ctrl+U while editing the location | Clear the path |
 | Ctrl+D | Bookmark the current local folder or network location |
 | Alt+D | Remove the current location’s bookmark |

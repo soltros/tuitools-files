@@ -54,6 +54,7 @@ pub(crate) struct Pane {
 pub(crate) struct Areas {
     pub location: Rect,
     pub address: Rect,
+    pub breadcrumbs: Vec<(Rect, crate::listing::Location)>,
     pub menu_buttons: Vec<(crate::menu::Menu, Rect)>,
     pub menu_items: Rect,
     pub menu_first: usize,
@@ -753,10 +754,7 @@ fn pill_surface(frame: &mut Frame, area: Rect, fill: Color, surround: Color) -> 
     inner
 }
 
-fn draw_pill(frame: &mut Frame, area: Rect, text: &str, glyph: &str, editing: bool) {
-    if area.is_empty() {
-        return;
-    }
+fn address_content(frame: &mut Frame, area: Rect, glyph: &str, editing: bool) -> (Rect, Style) {
     let fill = if editing { ADDRESS_FOCUS } else { ADDRESS };
     let style = Style::default().fg(TEXT).bg(fill);
     let mut inner = pill_surface(frame, area, fill, TOOLBAR);
@@ -772,6 +770,14 @@ fn draw_pill(frame: &mut Frame, area: Rect, text: &str, glyph: &str, editing: bo
         inner.x += 3;
         inner.width -= 3;
     }
+    (inner, style)
+}
+
+fn draw_pill(frame: &mut Frame, area: Rect, text: &str, glyph: &str, editing: bool) {
+    if area.is_empty() {
+        return;
+    }
+    let (inner, style) = address_content(frame, area, glyph, editing);
     if editing {
         let width = u16::try_from(text.width()).unwrap_or(u16::MAX);
         let offset = width.saturating_sub(inner.width.saturating_sub(1));
@@ -805,6 +811,117 @@ fn draw_pill(frame: &mut Frame, area: Rect, text: &str, glyph: &str, editing: bo
         };
         frame.render_widget(Paragraph::new(line).style(style), inner);
     }
+}
+
+fn breadcrumbs(tab: &Tab) -> Vec<(String, crate::listing::Location)> {
+    use crate::listing::Location;
+    use gio::prelude::FileExt;
+
+    let mut location = tab.location();
+    let mut segments = Vec::new();
+    loop {
+        let (label, parent) = match &location {
+            Location::Local(path) => (
+                path.file_name()
+                    .map_or_else(|| "/".into(), |name| name.to_string_lossy().into_owned()),
+                path.parent()
+                    .map(|parent| Location::Local(parent.to_path_buf())),
+            ),
+            Location::Remote(uri) => {
+                let parent = crate::remote::parent(uri).map(Location::Remote);
+                let name = parent
+                    .as_ref()
+                    .and_then(|_| gio::File::for_uri(uri).basename());
+                let label = name.map_or_else(
+                    || location.label(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                (label, parent)
+            }
+        };
+        let label = label.replace(char::is_control, "�");
+        match parent {
+            Some(parent) if parent != location => {
+                segments.push((label, location));
+                location = parent;
+            }
+            _ => {
+                segments.push((label, location));
+                break;
+            }
+        }
+    }
+    segments.reverse();
+    segments
+}
+
+fn draw_breadcrumbs(
+    frame: &mut Frame,
+    area: Rect,
+    segments: Vec<(String, crate::listing::Location)>,
+    glyph: &str,
+    areas: &mut Areas,
+) {
+    let (inner, style) = address_content(frame, area, glyph, false);
+    if inner.is_empty() {
+        return;
+    }
+    let separator = " / ";
+    let mut width = 0;
+    let mut first = segments.len();
+    for (index, (name, _)) in segments.iter().enumerate().rev() {
+        let join = if width == 0 {
+            0
+        } else if name == "/" {
+            1
+        } else {
+            separator.len()
+        };
+        let next = width + name.width() + join;
+        let ellipsis = usize::from(index > 0) * 2;
+        if next + ellipsis > usize::from(inner.width) {
+            break;
+        }
+        width = next;
+        first = index;
+    }
+    if first == segments.len() {
+        let label = &segments.last().expect("each path has a segment").0;
+        let width = usize::from(inner.width);
+        let text = format!("{}…", field(label, width - 1).trim_end());
+        frame.render_widget(
+            Paragraph::new(text).style(style.add_modifier(Modifier::BOLD)),
+            inner,
+        );
+        return;
+    }
+
+    let mut x = inner.x;
+    let mut spans = Vec::new();
+    let muted = Style::default().fg(MUTED);
+    if first > 0 {
+        spans.push(Span::styled("… ", muted));
+        x += 2;
+    }
+    let last = segments.len() - 1;
+    for (index, (name, target)) in segments.into_iter().enumerate().skip(first) {
+        let cells = name.width() as u16;
+        if index < last {
+            areas
+                .breadcrumbs
+                .push((Rect::new(x, inner.y, cells, 1), target));
+            let after = if name == "/" { " " } else { separator };
+            spans.push(Span::styled(name, muted));
+            spans.push(Span::styled(after, muted));
+            x += cells + after.len() as u16;
+        } else {
+            spans.push(Span::styled(
+                name,
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), inner);
 }
 
 fn from_right(area: &mut Rect, width: u16) -> Rect {
@@ -903,13 +1020,12 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         address.width -= 12;
     }
     let path = display_path(tab);
-    let text = if let Some(search) = &tab.search {
+    let text = tab.search.as_ref().map_or(path.clone(), |search| {
         format!("{path} · {}", search.query.replace(char::is_control, "�"))
-    } else if tab.remote_uri.is_none() && path.starts_with('/') {
-        format!("/{}", path[1..].replace('/', " / "))
-    } else {
-        path
-    };
+    });
+    let segments =
+        (!tab.trash && tab.search.is_none() && tab.remote_uri.as_deref() != Some("network:///"))
+            .then(|| breadcrumbs(tab));
     let glyph = if tab.trash {
         "\u{f1f8}"
     } else if tab.remote_uri.is_some() {
@@ -918,12 +1034,25 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         "\u{f115}"
     };
     if address.width >= 12 {
+        let label_width = segments.as_ref().map_or_else(
+            || text.width(),
+            |segments| {
+                segments.iter().map(|(name, _)| name.width()).sum::<usize>()
+                    + (segments.len() - 1) * 3
+            },
+        );
         address.width = address
             .width
-            .min((text.width() + 7).min(usize::from(u16::MAX)) as u16);
+            .min(u16::try_from(label_width + 7).unwrap_or(u16::MAX));
     }
     areas.address = address;
-    draw_pill(frame, address, &text, glyph, false);
+    if let Some(segments) = segments {
+        if !address.is_empty() {
+            draw_breadcrumbs(frame, address, segments, glyph, areas);
+        }
+    } else {
+        draw_pill(frame, address, &text, glyph, false);
+    }
 }
 
 fn draw_menu_bar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
@@ -1606,6 +1735,49 @@ mod tests {
         assert!(browser.menu.is_none());
         assert_eq!(browser.clipboard.as_ref().unwrap().paths.len(), 2);
     }
+    #[test]
+    fn clicking_a_unicode_breadcrumb_jumps_to_the_ancestor() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let root = tempfile::tempdir().unwrap();
+        let ancestor = root.path().join("親");
+        let child = ancestor.join("middle").join("child");
+        fs::create_dir_all(&child).unwrap();
+        let mut browser = Browser::new(child.clone()).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut areas = Areas::default();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        let parent = crate::listing::Location::Local(ancestor.canonicalize().unwrap());
+        let (hit, _) = areas
+            .breadcrumbs
+            .iter()
+            .find(|(_, target)| *target == parent)
+            .unwrap();
+        assert_eq!(hit.width, 2);
+        assert_eq!(terminal.backend().buffer()[(hit.x, hit.y)].symbol(), "親");
+        browser
+            .mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: hit.x + 1,
+                    row: hit.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &areas,
+            )
+            .unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        assert!(browser.tabs[0].location() == parent);
+        assert!(
+            browser.tabs[0].back.last()
+                == Some(&crate::listing::Location::Local(
+                    child.canonicalize().unwrap()
+                ))
+        );
+    }
+
     #[test]
     fn toolbar_places_up_between_history_buttons_and_fills_the_viewport() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
