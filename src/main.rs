@@ -197,6 +197,7 @@ struct Browser {
     active: usize,
     split: Option<Split>,
     show_info: bool,
+    show_view_controls: bool,
     shell_focused: bool,
     preview: view::Preview,
     clipboard: Option<Clipboard>,
@@ -247,6 +248,7 @@ impl Browser {
             active: 0,
             split: None,
             show_info: false,
+            show_view_controls: false,
             shell_focused: false,
             preview: view::Preview::default(),
             clipboard: None,
@@ -1302,6 +1304,9 @@ impl Browser {
             (KeyCode::Delete, KeyModifiers::NONE) => self.trash_selection()?,
             (KeyCode::F(3), _) => self.toggle_split()?,
             (KeyCode::F(9), _) => self.show_info = !self.show_info,
+            (KeyCode::Char('o'), KeyModifiers::ALT) => {
+                self.show_view_controls = !self.show_view_controls
+            }
             (KeyCode::Tab, KeyModifiers::NONE) if self.split.is_some() => {
                 if let Some(split) = &self.split {
                     self.switch_tab(split.other);
@@ -1421,6 +1426,9 @@ impl Browser {
         }
         let files = pane.map_or(Rect::default(), |pane| pane.rows);
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if areas.disclosure.contains(point) => {
+                self.show_view_controls = !self.show_view_controls;
+            }
             MouseEventKind::Down(MouseButton::Left) if areas.shell_button.contains(point) => {
                 self.toggle_shell()?
             }
@@ -1464,7 +1472,8 @@ impl Browser {
                             self.navigate(home)?;
                         }
                     }
-                    _ => self.edit_location(),
+                    _ if areas.address.contains(point) => self.edit_location(),
+                    _ => {}
                 }
             }
 
