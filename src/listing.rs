@@ -72,7 +72,8 @@ impl Job {
             .spawn(move || {
                 let result = match worker_target {
                     target if is_trash => {
-                        crate::trash::list(&cancellation).map(|entries| (target, entries))
+                        crate::trash::list(&cancellation, &worker_gio_cancel)
+                            .map(|entries| (target, entries))
                     }
                     Location::Local(path) => path.canonicalize().and_then(|resolved| {
                         Browser::read(&resolved, show_hidden, &cancellation)

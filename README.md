@@ -18,20 +18,31 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 
 | Input | Action |
 | --- | --- |
-| Up, Down, Home, End | Move the selection |
+| Up, Down, PageUp, PageDown, Home, End | Move the selection |
 | File → Open With, or right-click a file → Open With | Choose a desktop app for the focused file. Click Open or press Enter to open it. Click Set Default or press D to save the desktop-wide default for that file type |
 | Click a file or folder | Select the item |
 | Click blank space in the file pane | Clear the selection |
 | Double-click a file or folder | Open it |
 | Alt+1 or View → Icons | Show the Nerd Font icon grid |
-| Alt+2 or View → Details | Show the file list and columns |
+| Alt+2 or View → Details | Show the sortable file list and columns (click headers to sort) |
+| Alt+3 or View → Compact | Show the multi-column compact file list |
+| Alt+4 or View → Plain (icon-less) | Show the pure-text icon-less file list (`[DIR]`, `[LNK]`, `[EXE]`) |
+| Alt+5 or View → Columns (Miller) | Show 3-pane Miller columns (parent, current, live preview) |
+| Alt+I or View → Show icons | Toggle Nerd Font icons on/off globally across views, sidebar, toolbar, and status bar |
+| Alt+S / Alt+R or click column headers | Cycle sort field (Name, Size, Modified, Type) or reverse sort order |
+| `/` or View → Filter current folder | Live-filter the current folder incrementally (`Esc` clears) |
 | Ctrl+F or click Search | Search the current folder and its subfolders by filename, with results appearing as they are found |
 | Esc in search results | Return to the folder |
 | Right-click a file, folder, or empty space | Open a context menu for that part of the file pane |
 | Shift+F10 | Open the context menu for the focused item |
 | Click a menu or press F10 | Open the menu bar. Use arrows and Enter to choose an action |
-| F9 or View → Toggle Info | Toggle the Info sidebar |
-| F2 | Rename the selected item locally or on a writable GVfs share |
+| F9 or Space or View → Toggle Info | Toggle the Info & Quick Preview sidebar (MIME type, owner, permissions, text or folder preview) |
+| F2 | Rename the focused item, or open the interactive Bulk Rename dialog when multiple local items are selected |
+| Ctrl+Z or Edit → Undo | Undo the last local rename, bulk rename, new file/folder, or symlink |
+| Ctrl+Shift+D or Edit → Duplicate | Duplicate selected local item(s) in place |
+| Ctrl+Shift+C or Edit → Copy path | Copy selected path(s) or current folder path to the system clipboard (`wl-copy`, `xclip`, `xsel`, or OSC 52) |
+| Edit → Create symlink… | Create a symbolic link to the selected or copied local item |
+| File → Compress / Extract | Create `.tar.gz`/`.zip` archives or extract `.zip`, `.tar.*`, and `.7z` archives in the background |
 | F7 or Ctrl+Shift+N | Create a folder locally or on a writable GVfs share |
 | File → New empty file, or right-click empty space in a folder | Create an empty file |
 | Delete | Move the selection to the desktop Trash using `gio` |
@@ -39,21 +50,22 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Click a device under Devices | Open a mounted volume or mount an available one |
 | Click the eject icon or press Alt+E in the mounted folder | Eject or unmount the device |
 | Click Browse Network or enter a GVfs URI | Open available network locations and shares |
-| Go → Connect to Server, or Connect to Server in Browse Network | Enter a server URL, such as smb://server/share |
+| Ctrl+K, Go → Connect to Server, or Connect to Server… in sidebar / Browse Network | Open the Connect to Server dialog with protocol presets (SMB, SFTP, WebDAV/S, FTP, NFS), port/path/username fields, optional bookmarking, and recent servers |
 | Click Trash or enter `trash:///` | Browse the desktop Trash in a tab |
 | R or click Restore in Trash | Restore the selection to its original location |
 | E or click Empty Trash in Trash | Permanently delete all trashed items after confirmation |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, and paste across tabs or panes, including accessible GVfs shares |
 | Esc during a transfer | Stop after the current item finishes |
-| Mouse wheel | Move through the listing |
+| Mouse wheel | Smoothly scroll the viewport without losing selection |
 | Enter | Open the focused item |
 | Shift+click or Shift+arrow | Extend the selection |
 | Ctrl+click or Ctrl+Space | Toggle an item in the selection |
-| Ctrl+A | Select everything in the listing |
+| Ctrl+A / Ctrl+Shift+I | Select all / Invert selection |
 | Ctrl+S or Edit → Select by Pattern | Select visible items by a case-sensitive filename pattern such as `*.pdf` or `photo?.jpg` |
 | Alt+Up or Backspace | Open the parent folder |
 | Alt+Left, Alt+Right | Go back or forward |
-| Click a parent segment in the location bar | Open that folder |\n| Ctrl+L or click the current folder name in the location bar | Edit the location |
+| Click a parent segment in the location bar | Open that folder |
+| Ctrl+L or click the current folder name in the location bar | Edit the location (`Tab` completes paths, `~` expands home, full cursor movement) |
 | Ctrl+U while editing the location | Clear the path |
 | Ctrl+D | Bookmark the current local folder or network location |
 | Alt+D | Remove the current location’s bookmark |

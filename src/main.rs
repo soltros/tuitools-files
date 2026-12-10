@@ -1,9 +1,9 @@
 use std::{
     collections::{BTreeSet, HashMap},
     env,
-    ffi::{CString, OsStr, OsString},
+    ffi::{OsStr, OsString},
     fs, io,
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -16,10 +16,21 @@ use ratatui::{
     widgets::ListState,
 };
 
+const MAX_HISTORY: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum StatusTone {
+    #[default]
+    Info,
+    Success,
+    Error,
+}
+
 struct Entry {
     name: OsString,
     directory: bool,
     metadata: Option<fs::Metadata>,
+    remote_size: Option<u64>,
     trashed: Option<trash::Item>,
     remote_uri: Option<String>,
 }
@@ -33,6 +44,32 @@ impl Entry {
             .map_or(self.name.as_os_str(), OsStr::new)
     }
 
+    fn byte_len(&self) -> u64 {
+        if self.directory {
+            return 0;
+        }
+        self.metadata
+            .as_ref()
+            .map(fs::Metadata::len)
+            .or(self.remote_size)
+            .unwrap_or(0)
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .is_some_and(fs::Metadata::is_symlink)
+    }
+
+    fn is_executable(&self) -> bool {
+        !self.directory
+            && !self.is_symlink()
+            && self
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+
     fn from_path(name: OsString, path: &Path) -> Self {
         let metadata = fs::symlink_metadata(path).ok();
         let directory = metadata
@@ -42,6 +79,7 @@ impl Entry {
             name,
             directory,
             metadata,
+            remote_size: None,
             trashed: None,
             remote_uri: None,
         }
@@ -51,13 +89,22 @@ impl Entry {
 struct Tab {
     directory: PathBuf,
     entries: Vec<Entry>,
+    filtered_out: Vec<Entry>,
+    folder_count: usize,
     listed_bytes: u64,
     cursor: ListState,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
-    icons: bool,
+    view_mode: sort::ViewMode,
+    sort: sort::SortConfig,
+    filter: Option<sort::TextBuffer>,
+    filter_editing: bool,
     tile_columns: usize,
     tile_offset: usize,
+    compact_rows: usize,
+    compact_columns: usize,
+    compact_offset: usize,
+    page_rows: usize,
     back: Vec<Location>,
     forward: Vec<Location>,
     remote_uri: Option<String>,
@@ -71,17 +118,29 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(directory: PathBuf, entries: Vec<Entry>, show_hidden: bool) -> Self {
+    fn new(directory: PathBuf, mut entries: Vec<Entry>, show_hidden: bool) -> Self {
+        let sort = sort::SortConfig::default();
+        sort::sort_entries(&mut entries, sort);
+        let (folder_count, listed_bytes) = Self::summarize(&entries);
         Self {
             directory,
-            listed_bytes: Self::listed_bytes(&entries),
             entries,
+            filtered_out: Vec::new(),
+            folder_count,
+            listed_bytes,
             cursor: ListState::default(),
             selected: BTreeSet::new(),
             anchor: None,
-            icons: true,
+            view_mode: sort::ViewMode::Icons,
+            sort,
+            filter: None,
+            filter_editing: false,
             tile_columns: 1,
             tile_offset: 0,
+            compact_rows: 1,
+            compact_columns: 1,
+            compact_offset: 0,
+            page_rows: 10,
             back: Vec::new(),
             forward: Vec::new(),
             remote_uri: None,
@@ -95,15 +154,127 @@ impl Tab {
         }
     }
 
-    fn listed_bytes(entries: &[Entry]) -> u64 {
-        entries
+    fn summarize(entries: &[Entry]) -> (usize, u64) {
+        let mut folders = 0usize;
+        let mut bytes = 0u64;
+        for entry in entries {
+            if entry.directory {
+                folders += 1;
+            } else {
+                bytes = bytes.saturating_add(entry.byte_len());
+            }
+        }
+        (folders, bytes)
+    }
+
+    fn update_summary(&mut self) {
+        let (folders, bytes) = Self::summarize(&self.entries);
+        self.folder_count = folders;
+        self.listed_bytes = bytes;
+    }
+
+    fn total_entries(&self) -> usize {
+        self.entries.len() + self.filtered_out.len()
+    }
+
+    fn selected_bytes(&self) -> u64 {
+        self.selected
             .iter()
-            .filter(|entry| !entry.directory)
-            .filter_map(|entry| entry.metadata.as_ref().map(fs::Metadata::len))
+            .filter_map(|&index| self.entries.get(index))
+            .map(Entry::byte_len)
             .fold(0, u64::saturating_add)
     }
 
+    fn push_history(stack: &mut Vec<Location>, location: Location) {
+        if stack.len() >= MAX_HISTORY {
+            stack.remove(0);
+        }
+        stack.push(location);
+    }
+
+    fn apply_sort_and_filter(&mut self, preserve_selection: bool) {
+        let prev_cursor_id = preserve_selection
+            .then(|| {
+                self.cursor
+                    .selected()
+                    .and_then(|i| self.entries.get(i))
+                    .map(|e| e.identity().to_os_string())
+            })
+            .flatten();
+        let prev_selected_ids: BTreeSet<OsString> = if preserve_selection {
+            self.selected
+                .iter()
+                .filter_map(|&i| self.entries.get(i))
+                .map(|e| e.identity().to_os_string())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        // Recombine all entries, sort, then re-split by active filter.
+        self.entries.append(&mut self.filtered_out);
+        if self.search.is_none() {
+            sort::sort_entries(&mut self.entries, self.sort);
+        }
+        if let Some(query) = self
+            .filter
+            .as_ref()
+            .map(|buf| buf.text.as_str())
+            .filter(|q| !q.trim().is_empty())
+        {
+            let mut matching = Vec::with_capacity(self.entries.len());
+            let mut hidden = Vec::new();
+            for entry in self.entries.drain(..) {
+                let name = entry.name.to_string_lossy();
+                if ops::filter_matches(query, &name) {
+                    matching.push(entry);
+                } else {
+                    hidden.push(entry);
+                }
+            }
+            self.entries = matching;
+            self.filtered_out = hidden;
+        }
+        self.update_summary();
+
+        if preserve_selection {
+            let mut selected = BTreeSet::new();
+            let mut cursor = None;
+            for (index, entry) in self.entries.iter().enumerate() {
+                let id = entry.identity();
+                if prev_selected_ids.contains(id) {
+                    selected.insert(index);
+                }
+                if prev_cursor_id.as_deref() == Some(id) {
+                    cursor = Some(index);
+                }
+            }
+            let cursor = cursor.or_else(|| selected.first().copied());
+            self.selected = selected;
+            self.cursor.select(cursor);
+            self.anchor = cursor;
+        } else {
+            let first = (!self.entries.is_empty()).then_some(0);
+            self.cursor = ListState::default().with_selected(first);
+            self.selected = first.into_iter().collect();
+            self.anchor = first;
+            self.tile_offset = 0;
+            self.compact_offset = 0;
+        }
+    }
+
+    fn clear_filter(&mut self) {
+        self.filter = None;
+        self.filter_editing = false;
+        if !self.filtered_out.is_empty() {
+            self.apply_sort_and_filter(true);
+        }
+    }
+
     fn select(&mut self, index: usize, modifiers: KeyModifiers) {
+        if index >= self.entries.len() {
+            return;
+        }
         let previous = self.cursor.selected();
         self.cursor.select(Some(index));
         if modifiers.contains(KeyModifiers::SHIFT) {
@@ -145,6 +316,46 @@ impl Tab {
         }
     }
 
+    fn scroll_viewport(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        match self.view_mode {
+            sort::ViewMode::Icons => {
+                let cols = self.tile_columns.max(1);
+                let total_rows = self.entries.len().div_ceil(cols);
+                let visible_rows = self.page_rows.max(1);
+                let max_offset = total_rows.saturating_sub(visible_rows);
+                self.tile_offset = self
+                    .tile_offset
+                    .saturating_add_signed(delta)
+                    .min(max_offset);
+            }
+            sort::ViewMode::Compact => {
+                let rows = self.compact_rows.max(1);
+                let total_cols = self.entries.len().div_ceil(rows);
+                let visible_cols = self.compact_columns.max(1);
+                let max_offset = total_cols.saturating_sub(visible_cols);
+                self.compact_offset = self
+                    .compact_offset
+                    .saturating_add_signed(delta)
+                    .min(max_offset);
+            }
+            sort::ViewMode::Details | sort::ViewMode::Plain | sort::ViewMode::Columns => {
+                let visible = self.page_rows.max(1);
+                let max_offset = self.entries.len().saturating_sub(visible);
+                let next = self
+                    .cursor
+                    .offset()
+                    .saturating_add_signed(delta)
+                    .min(max_offset);
+                *self.cursor.offset_mut() = next;
+                // Keep cursor inside viewport only if a cursor exists and we scrolled past it?
+                // Like modern GUI file managers, scrolling moves the viewport without altering selection!
+            }
+        }
+    }
+
     fn location(&self) -> Location {
         self.remote_uri.as_ref().map_or_else(
             || Location::Local(self.directory.clone()),
@@ -164,14 +375,14 @@ impl Tab {
                     .rsplit('/')
                     .next()
                     .unwrap_or(uri)
-                    .replace(char::is_control, "�")
+                    .replace(char::is_control, "")
             };
         }
         self.directory
             .file_name()
             .unwrap_or(self.directory.as_os_str())
             .to_string_lossy()
-            .replace(char::is_control, "�")
+            .replace(char::is_control, "")
     }
 }
 
@@ -183,29 +394,31 @@ struct Split {
 
 enum InputAction {
     Location,
-    ConnectServer,
     NewFolder,
     NewFile,
     Search,
     SelectPattern,
     Rename(Location),
+    CreateSymlink(PathBuf),
+    Compress(Vec<PathBuf>),
 }
 
 struct Input {
-    text: String,
+    buffer: sort::TextBuffer,
     action: InputAction,
 }
 
 impl Input {
     fn label(&self) -> &'static str {
         match self.action {
-            InputAction::Location => "Location",
-            InputAction::ConnectServer => "Server address (smb://, sftp://, davs://, ftp://…)",
+            InputAction::Location => "Location (Tab completes)",
             InputAction::NewFolder => "New folder",
             InputAction::NewFile => "New file",
             InputAction::Search => "Search filenames",
             InputAction::SelectPattern => "Select by pattern (* or ?)",
             InputAction::Rename(_) => "Rename",
+            InputAction::CreateSymlink(_) => "Symbolic link name",
+            InputAction::Compress(_) => "Archive name (.tar.gz or .zip)",
         }
     }
 }
@@ -220,10 +433,16 @@ struct Browser {
     active: usize,
     split: Option<Split>,
     show_info: bool,
+    show_icons: bool,
     menu: Option<menu::Open>,
     open_with: Option<open_with::Picker>,
+    bulk_rename: Option<ops::BulkRename>,
+    connect_dialog: Option<connect::Dialog>,
     shell_focused: bool,
     preview: preview::Preview,
+    disk_space: ops::DiskSpaceCache,
+    owners: ops::OwnerCache,
+    undo: ops::UndoStack,
     clipboard: Option<Clipboard>,
     transfer: Option<Transfer>,
     delete_confirmation: Option<DeleteConfirmation>,
@@ -236,8 +455,11 @@ struct Browser {
     releasing: Option<Location>,
     input: Option<Input>,
     status: Option<String>,
-    children: Vec<Child>,
+    status_tone: StatusTone,
+    children: Vec<(Child, Instant)>,
     last_click: Option<(usize, Instant)>,
+    /// Tracks whether viewport was manually scrolled via mouse wheel so render doesn't snap back.
+    manual_scroll: bool,
 }
 
 impl Browser {
@@ -276,11 +498,12 @@ impl Browser {
         };
         let mut tab = Tab::new(directory, Vec::new(), show_hidden);
         tab.listing = Some(listing::Job::start(target, action, show_hidden)?);
-        let (bookmarks, status) = match bookmarks::load() {
-            Ok(bookmarks) => (bookmarks, None),
+        let (bookmarks, status, status_tone) = match bookmarks::load() {
+            Ok(bookmarks) => (bookmarks, None, StatusTone::Info),
             Err(error) => (
                 Vec::new(),
                 Some(format!("Could not load bookmarks: {error}")),
+                StatusTone::Error,
             ),
         };
         Ok(Self {
@@ -288,10 +511,16 @@ impl Browser {
             active: 0,
             split: None,
             show_info: false,
+            show_icons: true,
             menu: None,
             open_with: None,
+            bulk_rename: None,
+            connect_dialog: None,
             shell_focused: false,
             preview: preview::Preview::default(),
+            disk_space: ops::DiskSpaceCache::default(),
+            owners: ops::OwnerCache::default(),
+            undo: ops::UndoStack::default(),
             clipboard: None,
             transfer: None,
             delete_confirmation: None,
@@ -304,9 +533,27 @@ impl Browser {
             releasing: None,
             input: None,
             status,
+            status_tone,
             children: Vec::new(),
             last_click: None,
+            manual_scroll: false,
         })
+    }
+
+    fn set_status(&mut self, tone: StatusTone, message: impl Into<String>) {
+        self.status_tone = tone;
+        self.status = Some(message.into());
+    }
+
+    fn clear_status(&mut self) {
+        self.status = None;
+        self.status_tone = StatusTone::Info;
+    }
+
+    pub(crate) fn has_recent_launch(&self) -> bool {
+        self.children
+            .iter()
+            .any(|(_, started)| started.elapsed() < Duration::from_secs(2))
     }
 
     fn duplicate_location(tab: &Tab) -> io::Result<Tab> {
@@ -315,6 +562,8 @@ impl Browser {
             .as_ref()
             .map_or_else(|| tab.location(), |job| job.target.clone());
         let mut new_tab = Tab::new(tab.directory.clone(), Vec::new(), tab.show_hidden);
+        new_tab.view_mode = tab.view_mode;
+        new_tab.sort = tab.sort;
         new_tab.listing = Some(listing::Job::start(
             target,
             listing::Action::Refresh(None),
@@ -333,6 +582,38 @@ impl Browser {
         Ok(())
     }
 
+    fn close_tab(&mut self, index: usize) -> bool {
+        if self.tabs.len() == 1 {
+            return self.transfer.is_none();
+        }
+        if index >= self.tabs.len() {
+            return false;
+        }
+        if index == self.active {
+            let next = self
+                .split
+                .take()
+                .map_or(self.active.min(self.tabs.len() - 2), |split| {
+                    split.other - usize::from(split.other > self.active)
+                });
+            self.tabs.remove(index);
+            self.switch_tab(next);
+        } else {
+            if let Some(split) = &mut self.split {
+                if split.other == index {
+                    self.split = None;
+                } else if split.other > index {
+                    split.other -= 1;
+                }
+            }
+            self.tabs.remove(index);
+            if self.active > index {
+                self.active -= 1;
+            }
+        }
+        false
+    }
+
     fn open_trash(&mut self) -> io::Result<()> {
         if let Some(index) = self.tabs.iter().position(|tab| tab.trash) {
             self.switch_tab(index);
@@ -344,6 +625,7 @@ impl Browser {
     fn new_trash_tab(&mut self) -> io::Result<()> {
         let directory = self.tabs[self.active].directory.clone();
         let mut tab = Tab::new(directory.clone(), Vec::new(), true);
+        tab.view_mode = self.tabs[self.active].view_mode;
         tab.trash = true;
         tab.listing = Some(listing::Job::start(
             Location::Local(directory),
@@ -359,7 +641,7 @@ impl Browser {
         let tab = &self.tabs[self.active];
         if tab.trash && tab.listing.is_none() && self.transfer.is_none() {
             if tab.entries.is_empty() {
-                self.status = Some("Trash is already empty".into());
+                self.set_status(StatusTone::Info, "Trash is already empty");
             } else {
                 self.delete_confirmation = Some(DeleteConfirmation::EmptyTrash);
             }
@@ -374,7 +656,7 @@ impl Browser {
             DeleteConfirmation::EmptyTrash => Transfer::empty_trash()?,
             DeleteConfirmation::Items(paths) => Transfer::delete(paths)?,
         });
-        self.status = None;
+        self.clear_status();
         Ok(())
     }
 
@@ -386,14 +668,14 @@ impl Browser {
         let paths = if tab.trash {
             tab.selected
                 .iter()
-                .filter_map(|&index| tab.entries[index].trashed.as_ref())
+                .filter_map(|&index| tab.entries.get(index)?.trashed.as_ref())
                 .map(|item| Location::Remote(item.uri.clone()))
                 .collect()
         } else {
             self.selected_paths()
         };
         if paths.is_empty() {
-            self.status = Some("Select at least one item first".into());
+            self.set_status(StatusTone::Info, "Select at least one item first");
         } else {
             self.delete_confirmation = Some(DeleteConfirmation::Items(paths));
         }
@@ -407,14 +689,14 @@ impl Browser {
         let paths: Vec<_> = tab
             .selected
             .iter()
-            .filter_map(|&index| tab.entries[index].trashed.as_ref())
+            .filter_map(|&index| tab.entries.get(index)?.trashed.as_ref())
             .map(|item| Location::Remote(item.uri.clone()))
             .collect();
         if paths.is_empty() {
-            self.status = Some("Select at least one item to restore".into());
+            self.set_status(StatusTone::Info, "Select at least one item to restore");
         } else {
             self.transfer = Some(Transfer::restore(paths)?);
-            self.status = None;
+            self.clear_status();
         }
         Ok(())
     }
@@ -445,8 +727,10 @@ impl Browser {
         }
         self.active = index;
         self.shell_focused = false;
-        self.status = None;
+        self.clear_status();
         self.last_click = None;
+        self.manual_scroll = false;
+        self.preview.invalidate_parent();
     }
 
     fn read(directory: &Path, show_hidden: bool, cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
@@ -464,24 +748,26 @@ impl Browser {
                 entries.push(Entry::from_path(name, &item.path()));
             }
         }
-        entries.sort_by(|left, right| {
-            right
-                .directory
-                .cmp(&left.directory)
-                .then_with(|| left.name.cmp(&right.name))
-        });
+        sort::sort_entries(&mut entries, sort::SortConfig::default());
         Ok(entries)
     }
 
-    fn set_listing(tab: &mut Tab, entries: Vec<Entry>, preferred: Option<&OsString>) {
+    fn set_listing(tab: &mut Tab, mut entries: Vec<Entry>, preferred: Option<&OsString>) {
+        if tab.search.is_none() {
+            sort::sort_entries(&mut entries, tab.sort);
+        }
+        tab.filtered_out.clear();
+        tab.filter = None;
+        tab.filter_editing = false;
         let cursor =
             preferred.and_then(|name| entries.iter().position(|entry| &entry.name == name));
-        tab.listed_bytes = Tab::listed_bytes(&entries);
         tab.entries = entries;
+        tab.update_summary();
         tab.cursor = ListState::default().with_selected(cursor);
         tab.selected = cursor.into_iter().collect();
         tab.anchor = cursor;
         tab.tile_offset = 0;
+        tab.compact_offset = 0;
     }
 
     fn refresh_tab(tab: &mut Tab, show_hidden: bool) -> io::Result<()> {
@@ -514,7 +800,7 @@ impl Browser {
 
     fn apply_refresh(
         tab: &mut Tab,
-        entries: Vec<Entry>,
+        mut entries: Vec<Entry>,
         show_hidden: bool,
         preferred: Option<&OsString>,
     ) {
@@ -523,21 +809,65 @@ impl Browser {
             tab.show_hidden = show_hidden;
             return;
         }
-        let lookup: HashMap<_, _> = entries
+        if tab.search.is_none() {
+            sort::sort_entries(&mut entries, tab.sort);
+        }
+        let prev_selected: BTreeSet<OsString> = tab
+            .selected
+            .iter()
+            .filter_map(|&index| tab.entries.get(index))
+            .map(|entry| entry.identity().to_os_string())
+            .collect();
+        let prev_cursor = tab
+            .cursor
+            .selected()
+            .and_then(|index| tab.entries.get(index))
+            .map(|entry| entry.identity().to_os_string());
+        let prev_anchor = tab
+            .anchor
+            .and_then(|index| tab.entries.get(index))
+            .map(|entry| entry.identity().to_os_string());
+
+        tab.filtered_out.clear();
+        tab.entries = entries;
+        if let Some(query) = tab
+            .filter
+            .as_ref()
+            .map(|b| b.text.as_str())
+            .filter(|q| !q.trim().is_empty())
+        {
+            let mut matching = Vec::with_capacity(tab.entries.len());
+            let mut hidden = Vec::new();
+            for entry in tab.entries.drain(..) {
+                if ops::filter_matches(query, &entry.name.to_string_lossy()) {
+                    matching.push(entry);
+                } else {
+                    hidden.push(entry);
+                }
+            }
+            tab.entries = matching;
+            tab.filtered_out = hidden;
+        }
+
+        let lookup: HashMap<&OsStr, usize> = tab
+            .entries
             .iter()
             .enumerate()
             .map(|(index, entry)| (entry.identity(), index))
             .collect();
-        let remap = |index: usize| lookup.get(tab.entries[index].identity()).copied();
-        let selected: BTreeSet<_> = tab.selected.iter().copied().filter_map(remap).collect();
-        let cursor = tab
-            .cursor
-            .selected()
-            .and_then(remap)
+        let selected: BTreeSet<_> = prev_selected
+            .iter()
+            .filter_map(|id| lookup.get(id.as_os_str()).copied())
+            .collect();
+        let cursor = prev_cursor
+            .as_deref()
+            .and_then(|id| lookup.get(id).copied())
             .or_else(|| selected.first().copied());
-        let anchor = tab.anchor.and_then(remap).or(cursor);
-        tab.listed_bytes = Tab::listed_bytes(&entries);
-        tab.entries = entries;
+        let anchor = prev_anchor
+            .as_deref()
+            .and_then(|id| lookup.get(id).copied())
+            .or(cursor);
+        tab.update_summary();
         tab.cursor.select(cursor);
         tab.selected = selected;
         tab.anchor = anchor;
@@ -545,9 +875,11 @@ impl Browser {
     }
 
     fn refresh_listing(&mut self, show_hidden: bool) -> io::Result<()> {
+        self.disk_space.invalidate();
+        self.preview.invalidate_parent();
         Self::refresh_tab(&mut self.tabs[self.active], show_hidden)?;
         self.last_click = None;
-        self.status = None;
+        self.clear_status();
         Ok(())
     }
 
@@ -562,8 +894,9 @@ impl Browser {
         if let Some(search) = &mut tab.search {
             search.cancel();
         }
-        self.status = None;
+        self.clear_status();
         self.last_click = None;
+        self.manual_scroll = false;
         Ok(())
     }
 
@@ -606,6 +939,7 @@ impl Browser {
                 Ok(result) => result,
                 Err(error) => {
                     if index == self.active {
+                        self.status_tone = StatusTone::Error;
                         self.status =
                             Some(format!("Could not open {}: {error}", job.target.label()));
                     }
@@ -629,6 +963,7 @@ impl Browser {
                     tab.cursor.select(first);
                     tab.anchor = first;
                     if index == self.active && tab.selected.len() < names.len() {
+                        self.status_tone = StatusTone::Info;
                         self.status =
                             Some("Some requested items were not found in this folder".into());
                     }
@@ -656,16 +991,16 @@ impl Browser {
                     Self::set_listing(tab, entries, preferred.as_ref());
                     match job.action {
                         listing::Action::Navigate if !from_trash && changed_location => {
-                            tab.back.push(previous);
+                            Tab::push_history(&mut tab.back, previous);
                             tab.forward.clear();
                         }
                         listing::Action::Back => {
                             tab.back.pop();
-                            tab.forward.push(previous);
+                            Tab::push_history(&mut tab.forward, previous);
                         }
                         listing::Action::Forward => {
                             tab.forward.pop();
-                            tab.back.push(previous);
+                            Tab::push_history(&mut tab.back, previous);
                         }
                         _ => {}
                     }
@@ -673,6 +1008,9 @@ impl Browser {
             }
             if index == self.active {
                 self.last_click = None;
+                self.manual_scroll = false;
+                self.preview.invalidate_parent();
+                self.disk_space.invalidate();
             }
         }
         changed
@@ -726,16 +1064,25 @@ impl Browser {
                     search::Update::Matches(entries) if tab.entries.is_empty() => {
                         Self::set_listing(tab, entries, None);
                     }
-                    search::Update::Matches(entries) => tab.entries.extend(entries),
-                    search::Update::Finished(Ok(skipped))
-                        if index == self.active && skipped > 0 =>
+                    search::Update::Matches(entries) => {
+                        tab.entries.extend(entries);
+                        tab.update_summary();
+                    }
+                    search::Update::Finished(Ok((skipped, truncated)))
+                        if index == self.active && (skipped > 0 || truncated) =>
                     {
-                        self.status = Some(format!(
-                            "{} matches · {skipped} entries could not be read",
-                            tab.entries.len()
-                        ));
+                        self.status_tone = StatusTone::Info;
+                        let mut msg = format!("{} matches", tab.entries.len());
+                        if truncated {
+                            msg.push_str(" (limit reached)");
+                        }
+                        if skipped > 0 {
+                            msg.push_str(&format!(" · {skipped} entries could not be read"));
+                        }
+                        self.status = Some(msg);
                     }
                     search::Update::Finished(Err(error)) if index == self.active => {
+                        self.status_tone = StatusTone::Error;
                         self.status = Some(format!("Search failed: {error}"));
                     }
                     search::Update::Finished(_) => {}
@@ -789,7 +1136,10 @@ impl Browser {
             return Ok(());
         }
         if self.tabs[self.active].trash {
-            self.status = Some("Press R to restore the selection to its original location".into());
+            self.set_status(
+                StatusTone::Info,
+                "Press R to restore the selection to its original location",
+            );
             return Ok(());
         }
         if let Some(entry) = self.tabs[self.active]
@@ -822,22 +1172,24 @@ impl Browser {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        self.children.push(child);
+        self.children.push((child, Instant::now()));
         Ok(())
     }
 
     fn poll_launches(&mut self) -> bool {
         let mut changed = false;
-        self.children.retain_mut(|child| match child.try_wait() {
+        self.children.retain_mut(|(child, _)| match child.try_wait() {
             Ok(None) => true,
             Ok(Some(exit)) if exit.success() => false,
             Ok(Some(exit)) => {
                 changed = true;
+                self.status_tone = StatusTone::Error;
                 self.status = Some(format!("Open failed ({exit})"));
                 false
             }
             Err(error) => {
                 changed = true;
+                self.status_tone = StatusTone::Error;
                 self.status = Some(error.to_string());
                 false
             }
@@ -858,25 +1210,26 @@ impl Browser {
     }
 
     fn start_input(&mut self, action: InputAction, text: String) {
-        self.input = Some(Input { text, action });
-        self.status = None;
+        self.input = Some(Input {
+            buffer: sort::TextBuffer::new(text),
+            action,
+        });
+        self.clear_status();
+    }
+
+    fn start_input_with_cursor(&mut self, action: InputAction, text: String, cursor: usize) {
+        self.input = Some(Input {
+            buffer: sort::TextBuffer::with_cursor(text, cursor),
+            action,
+        });
+        self.clear_status();
     }
 
     fn select_pattern(&mut self, pattern: &str) -> io::Result<()> {
-        use gio::glib::ffi;
-
         if pattern.is_empty() {
             return Ok(());
         }
-        let pattern = CString::new(pattern).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Pattern contains a null character",
-            )
-        })?;
         let tab = &mut self.tabs[self.active];
-        // GLib copies the pattern. Each candidate is a null-terminated UTF-8 display name.
-        let spec = unsafe { ffi::g_pattern_spec_new(pattern.as_ptr()) };
         tab.selected = tab
             .entries
             .iter()
@@ -887,26 +1240,32 @@ impl Browser {
                 } else {
                     &entry.name
                 };
-                let name = CString::new(name.to_string_lossy().as_bytes()).ok()?;
-                let matches = unsafe { ffi::g_pattern_match_string(spec, name.as_ptr()) != 0 };
-                matches.then_some(index)
+                ops::glob_match(pattern, &name.to_string_lossy()).then_some(index)
             })
             .collect();
-        // The matcher is local to this call and no references to it escape.
-        unsafe { ffi::g_pattern_spec_free(spec) };
+        let matched = tab.selected.len();
         if let Some(first) = tab.selected.first().copied() {
             tab.cursor.select(Some(first));
             tab.anchor = Some(first);
+            self.set_status(
+                StatusTone::Success,
+                format!("Selected {matched} items matching \"{pattern}\""),
+            );
         } else {
-            self.status = Some("No items matched the pattern".into());
+            self.set_status(StatusTone::Info, "No items matched the pattern");
         }
         Ok(())
     }
 
     fn start_rename(&mut self) {
         let tab = &self.tabs[self.active];
+        if tab.selected.len() > 1 && tab.remote_uri.is_none() && !tab.trash && tab.search.is_none()
+        {
+            self.start_bulk_rename();
+            return;
+        }
         if tab.selected.len() != 1 {
-            self.status = Some("Select one item to rename".into());
+            self.set_status(StatusTone::Info, "Select one item to rename");
         } else if let Some(entry) = tab
             .selected
             .first()
@@ -917,12 +1276,396 @@ impl Browser {
                 .and_then(|name| name.to_str())
                 .unwrap_or_default()
                 .to_owned();
+            // Place cursor right before the file extension for non-directories (like Thunar/Finder).
+            let cursor = if !entry.directory
+                && let Some(dot) = text.rfind('.')
+                && dot > 0
+            {
+                dot
+            } else {
+                text.len()
+            };
             let source = entry.remote_uri.as_ref().map_or_else(
                 || Location::Local(tab.directory.join(&entry.name)),
                 |uri| Location::Remote(uri.clone()),
             );
-            self.start_input(InputAction::Rename(source), text);
+            self.start_input_with_cursor(InputAction::Rename(source), text, cursor);
         }
+    }
+
+    fn start_bulk_rename(&mut self) {
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.remote_uri.is_some() || tab.search.is_some() {
+            self.set_status(
+                StatusTone::Info,
+                "Bulk rename requires a local folder listing",
+            );
+            return;
+        }
+        let originals: Vec<OsString> = tab
+            .selected
+            .iter()
+            .filter_map(|&index| tab.entries.get(index))
+            .map(|entry| entry.name.clone())
+            .collect();
+        if originals.is_empty() {
+            self.set_status(StatusTone::Info, "Select items to bulk rename");
+            return;
+        }
+        self.bulk_rename = Some(ops::BulkRename::new(tab.directory.clone(), originals));
+        self.shell_focused = false;
+        self.clear_status();
+    }
+
+    fn duplicate_selection(&mut self) -> io::Result<()> {
+        if self.transfer.is_some() || self.device_busy {
+            return Ok(());
+        }
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.remote_uri.is_some() {
+            self.set_status(StatusTone::Info, "Duplicate requires local items");
+            return Ok(());
+        }
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            self.set_status(StatusTone::Info, "Select at least one item to duplicate");
+            return Ok(());
+        }
+        self.transfer = Some(Transfer::duplicate(paths)?);
+        self.clear_status();
+        Ok(())
+    }
+
+    fn copy_path_to_clipboard(&mut self) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        let paths = self.selected_paths();
+        let text = if paths.is_empty() {
+            tab.location().label()
+        } else {
+            paths
+                .iter()
+                .map(Location::label)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let via = ops::copy_to_system_clipboard(&text)?;
+        let count = paths.len().max(1);
+        self.set_status(
+            StatusTone::Success,
+            format!(
+                "Copied {} {} via {via}",
+                count,
+                if count == 1 { "path" } else { "paths" }
+            ),
+        );
+        Ok(())
+    }
+
+    fn start_symlink(&mut self) {
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.remote_uri.is_some() || tab.listing.is_some() {
+            self.set_status(
+                StatusTone::Info,
+                "Symbolic links can only be created in local folders",
+            );
+            return;
+        }
+        let target = tab
+            .cursor
+            .selected()
+            .and_then(|i| tab.entries.get(i))
+            .map(|e| tab.directory.join(&e.name))
+            .or_else(|| {
+                self.clipboard.as_ref().and_then(|cb| {
+                    cb.paths.first().and_then(|loc| match loc {
+                        Location::Local(p) => Some(p.clone()),
+                        Location::Remote(_) => None,
+                    })
+                })
+            });
+        let Some(target) = target else {
+            self.set_status(
+                StatusTone::Info,
+                "Select an item or copy a local path first",
+            );
+            return;
+        };
+        let suggested = target
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map(|name| format!("Link to {name}"))
+            .unwrap_or_else(|| "link".into());
+        self.start_input(InputAction::CreateSymlink(target), suggested);
+    }
+
+    fn toggle_executable(&mut self) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.remote_uri.is_some() {
+            self.set_status(StatusTone::Info, "Permissions require a local file");
+            return Ok(());
+        }
+        let Some(entry) = tab
+            .cursor
+            .selected()
+            .and_then(|i| tab.entries.get(i))
+        else {
+            self.set_status(StatusTone::Info, "Select a file first");
+            return Ok(());
+        };
+        if entry.directory || entry.is_symlink() {
+            self.set_status(StatusTone::Info, "Select a regular file to toggle +x");
+            return Ok(());
+        }
+        let path = tab.directory.join(&entry.name);
+        let meta = fs::metadata(&path)?;
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        let make_exec = mode & 0o111 == 0;
+        let new_mode = if make_exec {
+            mode | 0o111
+        } else {
+            mode & !0o111
+        };
+        perms.set_mode(new_mode);
+        fs::set_permissions(&path, perms)?;
+        self.refresh_tabs();
+        self.set_status(
+            StatusTone::Success,
+            if make_exec {
+                "Marked file as executable (+x)"
+            } else {
+                "Removed executable permission (-x)"
+            },
+        );
+        Ok(())
+    }
+
+    fn start_compress(&mut self) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.remote_uri.is_some() || tab.search.is_some() {
+            self.set_status(StatusTone::Info, "Compress requires local items");
+            return;
+        }
+        let sources: Vec<PathBuf> = self
+            .selected_paths()
+            .into_iter()
+            .filter_map(|loc| match loc {
+                Location::Local(p) => Some(p),
+                Location::Remote(_) => None,
+            })
+            .collect();
+        if sources.is_empty() {
+            self.set_status(StatusTone::Info, "Select items to compress");
+            return;
+        }
+        let default_name = if sources.len() == 1 {
+            let stem = sources[0]
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("archive");
+            format!("{stem}.tar.gz")
+        } else {
+            format!("{}.tar.gz", tab.title())
+        };
+        let cursor = default_name.find('.').unwrap_or(default_name.len());
+        self.start_input_with_cursor(InputAction::Compress(sources), default_name, cursor);
+    }
+
+    fn extract_selected(&mut self) -> io::Result<()> {
+        if self.transfer.is_some() {
+            return Ok(());
+        }
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.remote_uri.is_some() {
+            self.set_status(StatusTone::Info, "Extract requires a local archive");
+            return Ok(());
+        }
+        let Some(entry) = tab
+            .cursor
+            .selected()
+            .and_then(|i| tab.entries.get(i))
+        else {
+            self.set_status(StatusTone::Info, "Select an archive to extract");
+            return Ok(());
+        };
+        if entry.directory || !transfer::is_archive(&entry.name) {
+            self.set_status(
+                StatusTone::Info,
+                "Select a .zip, .tar.*, or .7z archive to extract",
+            );
+            return Ok(());
+        }
+        let path = tab.directory.join(&entry.name);
+        self.transfer = Some(Transfer::extract(path)?);
+        self.clear_status();
+        Ok(())
+    }
+
+    fn open_terminal_here(&mut self) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        if tab.trash || tab.remote_uri.is_some() || tab.listing.is_some() {
+            self.set_status(StatusTone::Info, "Open a local folder first");
+            return Ok(());
+        }
+        let target_dir = tab
+            .cursor
+            .selected()
+            .and_then(|i| tab.entries.get(i))
+            .filter(|e| e.directory)
+            .map(|e| tab.directory.join(&e.name))
+            .unwrap_or_else(|| tab.directory.clone());
+
+        let tab = &mut self.tabs[self.active];
+        if tab.shell.as_ref().is_none_or(shell::Shell::ended) {
+            tab.shell = Some(shell::Shell::start(&target_dir, 10, 80)?);
+        } else if let Some(shell) = &tab.shell {
+            let escaped = target_dir
+                .to_string_lossy()
+                .replace('\'', "'\\''");
+            let cmd = format!("cd '{escaped}'\r");
+            let _ = shell.paste(&cmd);
+        }
+        tab.shell_visible = true;
+        self.shell_focused = true;
+        self.clear_status();
+        Ok(())
+    }
+
+    fn transfer_to_other_pane(&mut self, mode: Mode) -> io::Result<()> {
+        let Some(split) = self.split else {
+            self.set_status(StatusTone::Info, "Enable split view (F3) first");
+            return Ok(());
+        };
+        if self.transfer.is_some() || self.device_busy {
+            return Ok(());
+        }
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            self.set_status(StatusTone::Info, "Select at least one item first");
+            return Ok(());
+        }
+        let dest = self.tabs[split.other].location();
+        let cb = Clipboard { mode, paths };
+        self.transfer = Some(Transfer::paste(&cb, dest)?);
+        self.clear_status();
+        Ok(())
+    }
+
+    fn undo_last(&mut self) -> io::Result<()> {
+        if self.transfer.is_some() {
+            return Ok(());
+        }
+        match self.undo.undo()? {
+            Some(msg) => {
+                self.refresh_tabs();
+                self.set_status(StatusTone::Success, msg);
+            }
+            None => self.set_status(StatusTone::Info, "Nothing to undo"),
+        }
+        Ok(())
+    }
+
+    fn invert_selection(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        if tab.entries.is_empty() {
+            return;
+        }
+        let all: BTreeSet<usize> = (0..tab.entries.len()).collect();
+        tab.selected = all.difference(&tab.selected).copied().collect();
+        if let Some(first) = tab.selected.first().copied() {
+            if tab.cursor.selected().is_none() {
+                tab.cursor.select(Some(first));
+            }
+            tab.anchor = Some(first);
+        }
+    }
+
+    fn start_filter(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        if tab.listing.is_some() {
+            return;
+        }
+        if tab.filter.is_none() {
+            tab.filter = Some(sort::TextBuffer::new(String::new()));
+        }
+        tab.filter_editing = true;
+        self.shell_focused = false;
+        self.clear_status();
+    }
+
+    fn set_view_mode(&mut self, mode: sort::ViewMode) {
+        self.tabs[self.active].view_mode = mode;
+        self.manual_scroll = false;
+        self.set_status(StatusTone::Info, format!("View: {}", mode.label()));
+    }
+
+    fn sort_by(&mut self, key: sort::SortKey) {
+        let tab = &mut self.tabs[self.active];
+        tab.sort.select_column(key);
+        tab.apply_sort_and_filter(true);
+        let badge = tab.sort.badge();
+        self.set_status(StatusTone::Info, format!("Sorted by {badge}"));
+    }
+
+    fn toggle_sort_order(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        tab.sort.order = tab.sort.order.flip();
+        tab.apply_sort_and_filter(true);
+        let badge = tab.sort.badge();
+        self.set_status(StatusTone::Info, format!("Sorted by {badge}"));
+    }
+
+    fn toggle_dirs_first(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        tab.sort.directories_first = !tab.sort.directories_first;
+        tab.apply_sort_and_filter(true);
+        let state = if tab.sort.directories_first {
+            "Folders first: on"
+        } else {
+            "Folders first: off"
+        };
+        self.set_status(StatusTone::Info, state);
+    }
+
+    fn open_connect_dialog(&mut self) {
+        let recent = connect::load_recent();
+        self.connect_dialog = Some(connect::Dialog::new(recent));
+        self.menu = None;
+        self.shell_focused = false;
+        self.clear_status();
+    }
+
+    fn connect_to_server(&mut self, raw_uri: String, save_bookmark: bool) -> io::Result<()> {
+        let uri = raw_uri.trim();
+        let Location::Remote(uri) = launch_location(OsStr::new(uri))? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a remote server URL such as smb://server/share or sftp://host/path",
+            ));
+        };
+        if matches!(uri.as_str(), "trash:///" | "network:///") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a remote server address",
+            ));
+        }
+        let _ = connect::record_recent(&uri);
+        if save_bookmark {
+            let title = uri
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty() && !s.contains("://"))
+                .unwrap_or(&uri)
+                .to_owned();
+            if let Ok((bookmarks, _)) = bookmarks::add(Location::Remote(uri.clone()), title) {
+                self.bookmarks = bookmarks;
+            }
+        }
+        self.request_directory(Location::Remote(uri), listing::Action::Navigate)
     }
 
     fn submit_input(&mut self) -> io::Result<()> {
@@ -938,51 +1681,46 @@ impl Browser {
 
     fn apply_input(&mut self, input: &Input) -> io::Result<()> {
         let tab = &self.tabs[self.active];
-        if matches!(input.action, InputAction::ConnectServer) {
-            let uri = input.text.trim();
-            if bookmarks::is_safe_location_uri(uri)
-                && let Location::Remote(uri) = launch_location(OsStr::new(uri))?
-                && !matches!(uri.as_str(), "trash:///" | "network:///")
-            {
-                return self.request_directory(Location::Remote(uri), listing::Action::Navigate);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Enter a server URL such as smb://server/share without a password",
-            ));
-        }
+        let text = &input.buffer.text;
         if matches!(input.action, InputAction::Location) {
-            if input.text == "trash:///" {
+            let trimmed = text.trim();
+            if trimmed == "trash:///" {
                 return self.open_trash();
             }
-            if input.text.starts_with("file://") {
-                let path = gio::prelude::FileExt::path(&gio::File::for_uri(&input.text))
+            if trimmed.starts_with("file://") {
+                let path = gio::prelude::FileExt::path(&gio::File::for_uri(trimmed))
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "Invalid file URI")
                     })?;
                 return self.navigate(path);
             }
-            if input.text.contains("://") {
+            if trimmed.contains("://") {
                 return self.request_directory(
-                    Location::Remote(input.text.clone()),
+                    Location::Remote(trimmed.to_owned()),
                     listing::Action::Navigate,
                 );
             }
             if let Some(uri) = &tab.remote_uri
-                && !input.text.starts_with('/')
+                && !trimmed.starts_with('/')
+                && !trimmed.starts_with('~')
             {
                 let parent = gio::File::for_uri(uri);
-                let child = gio::prelude::FileExt::resolve_relative_path(&parent, &input.text);
+                let child = gio::prelude::FileExt::resolve_relative_path(&parent, trimmed);
                 return self.request_directory(
                     Location::Remote(gio::prelude::FileExt::uri(&child).to_string()),
                     listing::Action::Navigate,
                 );
             }
-            let path = tab.directory.join(&input.text);
+            let expanded = ops::expand_tilde(trimmed);
+            let path = if expanded.is_absolute() {
+                expanded
+            } else {
+                tab.directory.join(expanded)
+            };
             return self.navigate(path);
         }
         if matches!(input.action, InputAction::Search) {
-            let query = input.text.trim();
+            let query = text.trim();
             if query.is_empty() {
                 self.exit_search()?;
             } else {
@@ -992,9 +1730,9 @@ impl Browser {
             return Ok(());
         }
         if matches!(input.action, InputAction::SelectPattern) {
-            return self.select_pattern(&input.text);
+            return self.select_pattern(text);
         }
-        let name = &input.text;
+        let name = text;
         if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains('/') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1003,7 +1741,6 @@ impl Browser {
         }
         match &input.action {
             InputAction::Location
-            | InputAction::ConnectServer
             | InputAction::Search
             | InputAction::SelectPattern => {
                 unreachable!()
@@ -1013,14 +1750,30 @@ impl Browser {
                     self.transfer = Some(Transfer::create_folder(uri, name)?);
                     return Ok(());
                 }
-                fs::create_dir(tab.directory.join(name))?;
+                let created = tab.directory.join(name);
+                fs::create_dir(&created)?;
+                self.undo.push(ops::UndoAction::CreateFolder(created));
             }
             InputAction::NewFile => {
                 if let Some(uri) = &tab.remote_uri {
                     self.transfer = Some(Transfer::create_file(uri, name)?);
                     return Ok(());
                 }
-                fs::File::create_new(tab.directory.join(name))?;
+                let created = tab.directory.join(name);
+                fs::File::create_new(&created)?;
+                self.undo.push(ops::UndoAction::CreateFile(created));
+            }
+            InputAction::CreateSymlink(target) => {
+                let link_path = tab.directory.join(name);
+                std::os::unix::fs::symlink(target, &link_path)?;
+                self.undo.push(ops::UndoAction::CreateSymlink(link_path));
+                self.set_status(StatusTone::Success, format!("Created symlink {name}"));
+            }
+            InputAction::Compress(sources) => {
+                let archive_path = tab.directory.join(name);
+                self.transfer = Some(Transfer::compress(sources.clone(), archive_path)?);
+                self.clear_status();
+                return Ok(());
             }
             InputAction::Rename(Location::Remote(uri)) => {
                 self.transfer = Some(Transfer::rename_remote(uri.clone(), name.clone())?);
@@ -1029,6 +1782,12 @@ impl Browser {
             InputAction::Rename(Location::Local(source)) => {
                 let path = source.with_file_name(name);
                 transfer::rename(source, &path)?;
+                if source != &path {
+                    self.undo.push(ops::UndoAction::Rename {
+                        from: source.clone(),
+                        to: path.clone(),
+                    });
+                }
                 if let Some(clipboard) = &mut self.clipboard {
                     for queued in &mut clipboard.paths {
                         if let Location::Local(queued) = queued
@@ -1058,8 +1817,8 @@ impl Browser {
         let tab = &self.tabs[self.active];
         tab.selected
             .iter()
-            .map(|&index| {
-                let entry = &tab.entries[index];
+            .filter_map(|&index| tab.entries.get(index))
+            .map(|entry| {
                 entry.remote_uri.as_ref().map_or_else(
                     || Location::Local(tab.directory.join(&entry.name)),
                     |uri| Location::Remote(uri.clone()),
@@ -1074,20 +1833,20 @@ impl Browser {
         }
         let paths = self.selected_paths();
         if paths.is_empty() {
-            self.status = Some("Select at least one item first".into());
+            self.set_status(StatusTone::Info, "Select at least one item first");
             return;
         }
         let verb = if mode == Mode::Move { "cut" } else { "copied" };
-        self.status = Some(format!(
-            "{} {verb} to clipboard · Ctrl+V to paste",
-            paths.len()
-        ));
+        self.set_status(
+            StatusTone::Info,
+            format!("{} {verb} to clipboard · Ctrl+V to paste", paths.len()),
+        );
         self.clipboard = Some(Clipboard { paths, mode });
     }
 
     fn paste(&mut self) -> io::Result<()> {
         if self.device_busy {
-            self.status = Some("Wait for the device operation to finish".into());
+            self.set_status(StatusTone::Info, "Wait for the device operation to finish");
             return Ok(());
         }
         if self.transfer.is_some() {
@@ -1098,29 +1857,31 @@ impl Browser {
                 clipboard,
                 self.tabs[self.active].location(),
             )?);
-            self.status = None;
+            self.clear_status();
         } else {
-            self.status = Some("The file clipboard is empty".into());
+            self.set_status(StatusTone::Info, "The file clipboard is empty");
         }
         Ok(())
     }
 
     fn trash_selection(&mut self) -> io::Result<()> {
         if self.device_busy {
-            self.status = Some("Wait for the device operation to finish".into());
+            self.set_status(StatusTone::Info, "Wait for the device operation to finish");
             return Ok(());
         }
         let paths = self.selected_paths();
         if paths.is_empty() {
-            self.status = Some("Select at least one item first".into());
+            self.set_status(StatusTone::Info, "Select at least one item first");
         } else if self.transfer.is_none() {
             self.transfer = Some(Transfer::trash(paths)?);
-            self.status = None;
+            self.clear_status();
         }
         Ok(())
     }
 
     fn refresh_tabs(&mut self) {
+        self.disk_space.invalidate();
+        self.preview.invalidate_parent();
         for tab in &mut self.tabs {
             let _ = Self::refresh_tab(tab, tab.show_hidden);
         }
@@ -1141,7 +1902,12 @@ impl Browser {
                 self.clipboard = None;
             }
             self.refresh_tabs();
-            self.status = Some(status);
+            let tone = if status.contains("failed") || status.contains("unexpectedly") {
+                StatusTone::Error
+            } else {
+                StatusTone::Success
+            };
+            self.set_status(tone, status);
         }
         before != self.transfer.as_ref().map(Transfer::processed)
     }
@@ -1152,23 +1918,30 @@ impl Browser {
             tab.shell_visible = false;
             self.shell_focused = false;
         } else if tab.trash || tab.remote_uri.is_some() || tab.listing.is_some() {
-            self.status = Some("Open a local folder before starting a shell".into());
+            self.set_status(StatusTone::Info, "Open a local folder before starting a shell");
         } else {
             if tab.shell.as_ref().is_none_or(shell::Shell::ended) {
                 tab.shell = Some(shell::Shell::start(&tab.directory, 10, 80)?);
             }
             tab.shell_visible = true;
             self.shell_focused = true;
-            self.status = None;
+            self.clear_status();
         }
         Ok(())
     }
 
     fn paste_text(&mut self, text: &str) -> io::Result<()> {
-        if let Some(input) = &mut self.input {
-            input
-                .text
-                .extend(text.chars().filter(|ch| !ch.is_control()));
+        if let Some(dialog) = &mut self.connect_dialog {
+            dialog.paste(text);
+        } else if let Some(bulk) = &mut self.bulk_rename {
+            bulk.active_buffer_mut().insert_str(text);
+        } else if let Some(input) = &mut self.input {
+            input.buffer.insert_str(text);
+        } else if self.tabs[self.active].filter_editing
+            && let Some(filter) = &mut self.tabs[self.active].filter
+        {
+            filter.insert_str(text);
+            self.tabs[self.active].apply_sort_and_filter(false);
         } else if let Some(prompt) = &mut self.tabs[self.active].mount_prompt {
             prompt.paste(text);
         } else if self.shell_focused
@@ -1182,7 +1955,7 @@ impl Browser {
     fn bookmark_current(&mut self, remove: bool) -> io::Result<()> {
         let tab = &self.tabs[self.active];
         if tab.trash || tab.listing.is_some() {
-            self.status = Some("Open a folder before changing its bookmark".into());
+            self.set_status(StatusTone::Info, "Open a folder before changing its bookmark");
             return Ok(());
         }
         let (bookmarks, changed) = if remove {
@@ -1191,21 +1964,23 @@ impl Browser {
             bookmarks::add(tab.location(), tab.title())?
         };
         self.bookmarks = bookmarks;
-        self.status = Some(
-            match (remove, changed) {
-                (true, true) => "Bookmark removed",
-                (true, false) => "This folder has no bookmark",
-                (false, true) => "Bookmark added to Places",
-                (false, false) => "This folder is already bookmarked",
-            }
-            .into(),
-        );
+        let (tone, message) = match (remove, changed) {
+            (true, true) => (StatusTone::Success, "Bookmark removed"),
+            (true, false) => (StatusTone::Info, "This folder has no bookmark"),
+            (false, true) => (StatusTone::Success, "Bookmark added to Places"),
+            (false, false) => (StatusTone::Info, "This folder is already bookmarked"),
+        };
+        self.set_status(tone, message);
         Ok(())
     }
 
     fn visit_place(&mut self, target: &view::PlaceTarget) -> io::Result<()> {
         match target {
             view::PlaceTarget::Trash => self.open_trash(),
+            view::PlaceTarget::ConnectServer => {
+                self.open_connect_dialog();
+                Ok(())
+            }
             view::PlaceTarget::Device(device) => match &device.location {
                 Some(Location::Local(path)) => self.navigate(path.clone()),
                 Some(Location::Remote(uri)) => {
@@ -1222,7 +1997,7 @@ impl Browser {
 
     fn device_request(&mut self, request: devices::Request) -> io::Result<()> {
         if self.device_busy || self.transfer.is_some() {
-            self.status = Some("Wait for the current operation to finish".into());
+            self.set_status(StatusTone::Info, "Wait for the current operation to finish");
             return Ok(());
         }
         let Some(monitor) = &self.device_monitor else {
@@ -1239,7 +2014,7 @@ impl Browser {
         monitor.request(request)?;
         self.releasing = releasing;
         self.device_busy = true;
-        self.status = Some("Working on device…".into());
+        self.set_status(StatusTone::Info, "Working on device…");
         Ok(())
     }
 
@@ -1268,7 +2043,7 @@ impl Browser {
         {
             self.device_request(devices::Request::Release(device.key.clone()))?;
         } else {
-            self.status = Some("This folder is not on a removable mount".into());
+            self.set_status(StatusTone::Info, "This folder is not on a removable mount");
         }
         Ok(())
     }
@@ -1291,13 +2066,14 @@ impl Browser {
                             .retain(|device| device.location.as_ref() != Some(&root));
                         self.leave_removed_mount(&root);
                     }
-                    self.status = Some(
-                        match result {
-                            Ok(message) => message,
-                            Err(error) => format!("Device operation failed: {error}"),
-                        }
-                        .replace(char::is_control, "�"),
-                    );
+                    let (tone, message) = match result {
+                        Ok(message) => (StatusTone::Success, message),
+                        Err(error) => (
+                            StatusTone::Error,
+                            format!("Device operation failed: {error}"),
+                        ),
+                    };
+                    self.set_status(tone, message.replace(char::is_control, ""));
                 }
                 devices::Update::List(devices) => {
                     let previous = std::mem::replace(&mut self.devices, devices);
@@ -1338,6 +2114,7 @@ impl Browser {
                 if index == self.active {
                     self.input = None;
                     self.open_with = None;
+                    self.bulk_rename = None;
                     self.shell_focused = false;
                     self.last_click = None;
                 }
@@ -1364,22 +2141,35 @@ impl Browser {
             return None;
         }
         let row = usize::from(point.y - rows.y);
-        let index = if tab.icons {
-            let x = usize::from(point.x - rows.x);
-            let tile_width = view::tile_width(rows);
-            if (tile_width > 1 && x % tile_width == tile_width - 1)
-                || row % view::TILE_HEIGHT == view::TILE_HEIGHT - 1
-            {
-                return None;
+        let index = match tab.view_mode {
+            sort::ViewMode::Icons => {
+                let x = usize::from(point.x - rows.x);
+                let tile_width = view::tile_width(rows);
+                if (tile_width > 1 && x % tile_width == tile_width - 1)
+                    || row % view::TILE_HEIGHT == view::TILE_HEIGHT - 1
+                {
+                    return None;
+                }
+                let column = x / tile_width;
+                let row = row / view::TILE_HEIGHT;
+                if column >= tab.tile_columns || row >= view::tile_rows(rows) {
+                    return None;
+                }
+                (tab.tile_offset + row) * tab.tile_columns + column
             }
-            let column = x / tile_width;
-            let row = row / view::TILE_HEIGHT;
-            if column >= tab.tile_columns || row >= view::tile_rows(rows) {
-                return None;
+            sort::ViewMode::Compact => {
+                let x = usize::from(point.x - rows.x);
+                let col_width = view::compact_column_width(rows);
+                let column = x / col_width;
+                let rows_per_col = tab.compact_rows.max(1);
+                if column >= tab.compact_columns || row >= rows_per_col {
+                    return None;
+                }
+                (tab.compact_offset + column) * rows_per_col + row
             }
-            (tab.tile_offset + row) * tab.tile_columns + column
-        } else {
-            tab.cursor.offset() + row
+            sort::ViewMode::Details | sort::ViewMode::Plain | sort::ViewMode::Columns => {
+                tab.cursor.offset() + row
+            }
         };
         (index < tab.entries.len()).then_some(index)
     }
@@ -1422,17 +2212,17 @@ impl Browser {
             return Ok(());
         };
         if tab.trash || tab.listing.is_some() || entry.directory {
-            self.status = Some("Focus a file to choose an application".into());
+            self.set_status(StatusTone::Info, "Focus a file to choose an application");
             return Ok(());
         }
         let location = entry.remote_uri.as_ref().map_or_else(
             || Location::Local(tab.directory.join(&entry.name)),
             |uri| Location::Remote(uri.clone()),
         );
-        let title = entry.name.to_string_lossy().replace(char::is_control, "�");
+        let title = entry.name.to_string_lossy().replace(char::is_control, "");
         self.open_with = Some(open_with::Picker::start(location, title)?);
         self.shell_focused = false;
-        self.status = None;
+        self.clear_status();
         Ok(())
     }
 
@@ -1447,10 +2237,14 @@ impl Browser {
             }
             Some(open_with::Update::Finished(result)) => {
                 self.open_with = None;
-                self.status = Some(match result {
-                    Ok(message) => message,
-                    Err(error) => format!("Open With: {error}").replace(char::is_control, "�"),
-                });
+                let (tone, message) = match result {
+                    Ok(message) => (StatusTone::Success, message),
+                    Err(error) => (
+                        StatusTone::Error,
+                        format!("Open With: {error}").replace(char::is_control, ""),
+                    ),
+                };
+                self.set_status(tone, message);
                 true
             }
             None => false,
@@ -1458,7 +2252,7 @@ impl Browser {
     }
 
     fn menu_command(&mut self, command: menu::Command) -> io::Result<bool> {
-        if matches!(command, menu::Command::Text) {
+        if matches!(command, menu::Command::Text | menu::Command::Separator) {
             return Ok(false);
         }
         self.menu = None;
@@ -1476,9 +2270,7 @@ impl Browser {
             menu::Command::Shortcuts => self.menu = Some(menu::Open::new(menu::Menu::Shortcuts)),
             menu::Command::ShowInfo => self.show_info = true,
             menu::Command::OpenWith => self.choose_application()?,
-            menu::Command::ConnectServer => {
-                self.start_input(InputAction::ConnectServer, String::new())
-            }
+            menu::Command::ConnectServer => self.open_connect_dialog(),
             menu::Command::NewFile => {
                 let tab = &self.tabs[self.active];
                 if !tab.trash
@@ -1488,10 +2280,38 @@ impl Browser {
                 {
                     self.start_input(InputAction::NewFile, String::new());
                 } else {
-                    self.status = Some("Open a folder to create a file".into());
+                    self.set_status(StatusTone::Info, "Open a folder to create a file");
                 }
             }
-            menu::Command::Text => {}
+            menu::Command::Duplicate => self.duplicate_selection()?,
+            menu::Command::CopyPath => self.copy_path_to_clipboard()?,
+            menu::Command::CreateSymlink => self.start_symlink(),
+            menu::Command::ToggleExecutable => self.toggle_executable()?,
+            menu::Command::Compress => self.start_compress(),
+            menu::Command::Extract => self.extract_selected()?,
+            menu::Command::OpenTerminalHere => self.open_terminal_here()?,
+            menu::Command::BulkRename => self.start_bulk_rename(),
+            menu::Command::Undo => self.undo_last()?,
+            menu::Command::InvertSelection => self.invert_selection(),
+            menu::Command::CopyToOtherPane => self.transfer_to_other_pane(Mode::Copy)?,
+            menu::Command::MoveToOtherPane => self.transfer_to_other_pane(Mode::Move)?,
+            menu::Command::SetView(mode) => self.set_view_mode(mode),
+            menu::Command::ToggleIcons => {
+                self.show_icons = !self.show_icons;
+                self.set_status(
+                    StatusTone::Info,
+                    if self.show_icons {
+                        "Icons enabled"
+                    } else {
+                        "Icon-less mode enabled"
+                    },
+                );
+            }
+            menu::Command::SortBy(key) => self.sort_by(key),
+            menu::Command::ToggleSortOrder => self.toggle_sort_order(),
+            menu::Command::ToggleDirsFirst => self.toggle_dirs_first(),
+            menu::Command::StartFilter => self.start_filter(),
+            menu::Command::Text | menu::Command::Separator => {}
         }
         Ok(false)
     }
@@ -1506,6 +2326,7 @@ impl Browser {
     }
 
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
+        self.manual_scroll = false;
         if self.delete_confirmation.is_some() {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => {
@@ -1516,24 +2337,110 @@ impl Browser {
             }
             return Ok(false);
         }
+        if let Some(dialog) = &mut self.connect_dialog {
+            match dialog.handle_key(key) {
+                connect::Action::Continue => {}
+                connect::Action::Cancel => {
+                    self.connect_dialog = None;
+                    self.clear_status();
+                }
+                connect::Action::DeleteRecent(uri) => {
+                    let _ = connect::remove_recent(&uri);
+                }
+                connect::Action::Connect { uri, bookmark } => {
+                    match self.connect_to_server(uri, bookmark) {
+                        Ok(()) => self.connect_dialog = None,
+                        Err(error) => {
+                            if let Some(dialog) = &mut self.connect_dialog {
+                                dialog.error = Some(error.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(bulk) = &mut self.bulk_rename {
+            match bulk.handle_key(key) {
+                ops::BulkRenameAction::Continue => {}
+                ops::BulkRenameAction::Cancel => {
+                    self.bulk_rename = None;
+                    self.clear_status();
+                }
+                ops::BulkRenameAction::Apply => {
+                    match bulk.execute() {
+                        Ok((count, pairs)) => {
+                            self.bulk_rename = None;
+                            if !pairs.is_empty() {
+                                self.undo.push(ops::UndoAction::BulkRename(pairs));
+                            }
+                            self.refresh_tabs();
+                            self.set_status(
+                                StatusTone::Success,
+                                format!("Renamed {count} items"),
+                            );
+                        }
+                        Err(error) => {
+                            self.set_status(StatusTone::Error, error.to_string());
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
         if let Some(input) = &mut self.input {
             match (key.code, key.modifiers) {
                 (KeyCode::Esc, _) => {
                     self.input = None;
-                    self.status = None;
+                    self.clear_status();
                 }
                 (KeyCode::Enter, _) => {
-                    self.status = None;
+                    self.clear_status();
                     self.submit_input()?;
                 }
-                (KeyCode::Backspace, _) => {
-                    input.text.pop();
+                (KeyCode::Tab, _) if matches!(input.action, InputAction::Location) => {
+                    let base = self.tabs[self.active].directory.clone();
+                    if let Some(completed) = ops::complete_path(&input.buffer.text, &base) {
+                        input.buffer.set(completed);
+                    }
                 }
-                (KeyCode::Char('u'), KeyModifiers::CONTROL) => input.text.clear(),
-                (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                    input.text.push(character)
+                _ => {
+                    input.buffer.handle_key(key);
                 }
-                _ => {}
+            }
+            return Ok(false);
+        }
+
+        if self.tabs[self.active].filter_editing {
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => {
+                    self.tabs[self.active].clear_filter();
+                }
+                (KeyCode::Enter, _) => {
+                    let tab = &mut self.tabs[self.active];
+                    tab.filter_editing = false;
+                    if tab
+                        .filter
+                        .as_ref()
+                        .is_some_and(|b| b.text.trim().is_empty())
+                    {
+                        tab.clear_filter();
+                    }
+                }
+                (KeyCode::Up | KeyCode::Down, _) => {
+                    let tab = &mut self.tabs[self.active];
+                    tab.filter_editing = false;
+                    let delta = if key.code == KeyCode::Up { -1 } else { 1 };
+                    tab.move_cursor(delta, KeyModifiers::NONE);
+                }
+                _ => {
+                    let tab = &mut self.tabs[self.active];
+                    if let Some(buf) = &mut tab.filter
+                        && buf.handle_key(key)
+                    {
+                        tab.apply_sort_and_filter(false);
+                    }
+                }
             }
             return Ok(false);
         }
@@ -1542,7 +2449,7 @@ impl Browser {
             if key.code == KeyCode::Esc {
                 self.tabs[self.active].mount_prompt = None;
                 self.tabs[self.active].listing = None;
-                self.status = Some("Connection cancelled".into());
+                self.set_status(StatusTone::Info, "Connection cancelled");
             } else if prompt.handle(key) {
                 self.tabs[self.active].mount_prompt = None;
             }
@@ -1579,7 +2486,11 @@ impl Browser {
             }
             let requested = match (key.code, key.modifiers) {
                 (KeyCode::F(10), KeyModifiers::NONE) => Some(menu::Menu::File),
-                (KeyCode::Char(ch), KeyModifiers::ALT) if ch != 'e' => menu::Menu::from_letter(ch),
+                (KeyCode::Char(ch), KeyModifiers::ALT)
+                    if !matches!(ch, 'e' | 'i' | 's' | 'r' | 'd') =>
+                {
+                    menu::Menu::from_letter(ch)
+                }
                 _ => None,
             };
             if let Some(requested) = requested {
@@ -1627,7 +2538,7 @@ impl Browser {
                 (KeyCode::Delete, KeyModifiers::NONE) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
             )
         {
-            self.status = Some("This action currently needs a local folder".into());
+            self.set_status(StatusTone::Info, "This action currently needs a local folder");
             return Ok(false);
         }
         if self.tabs[self.active].trash {
@@ -1658,7 +2569,10 @@ impl Browser {
             }
             (KeyCode::Esc, KeyModifiers::NONE) if self.tabs[self.active].listing.is_some() => {
                 self.tabs[self.active].listing = None;
-                self.status = Some("Directory load cancelled".into());
+                self.set_status(StatusTone::Info, "Directory load cancelled");
+            }
+            (KeyCode::Esc, KeyModifiers::NONE) if self.tabs[self.active].filter.is_some() => {
+                self.tabs[self.active].clear_filter();
             }
             (KeyCode::Esc, KeyModifiers::NONE) if self.tabs[self.active].search.is_some() => {
                 self.exit_search()?;
@@ -1666,11 +2580,47 @@ impl Browser {
             (KeyCode::Char('q') | KeyCode::Esc, KeyModifiers::NONE) => {
                 return Ok(self.transfer.is_none());
             }
+            (KeyCode::Char('c' | 'C'), modifiers)
+                if modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT =>
+            {
+                self.copy_path_to_clipboard()?;
+            }
+            (KeyCode::Char('d' | 'D'), modifiers)
+                if modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT =>
+            {
+                self.duplicate_selection()?;
+            }
+            (KeyCode::Char('i' | 'I'), modifiers)
+                if modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT =>
+            {
+                self.invert_selection();
+            }
+            (KeyCode::Char('z'), KeyModifiers::CONTROL) => self.undo_last()?,
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.queue_selection(Mode::Copy),
             (KeyCode::Char('x'), KeyModifiers::CONTROL) => self.queue_selection(Mode::Move),
             (KeyCode::Char('v'), KeyModifiers::CONTROL) => self.paste()?,
-            (KeyCode::Char('1'), KeyModifiers::ALT) => self.tabs[self.active].icons = true,
-            (KeyCode::Char('2'), KeyModifiers::ALT) => self.tabs[self.active].icons = false,
+            (KeyCode::Char('1'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Icons),
+            (KeyCode::Char('2'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Details),
+            (KeyCode::Char('3'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Compact),
+            (KeyCode::Char('4'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Plain),
+            (KeyCode::Char('5'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Columns),
+            (KeyCode::Char('i' | 'I'), KeyModifiers::ALT) => {
+                self.show_icons = !self.show_icons;
+                self.set_status(
+                    StatusTone::Info,
+                    if self.show_icons {
+                        "Icons enabled"
+                    } else {
+                        "Icon-less mode enabled"
+                    },
+                );
+            }
+            (KeyCode::Char('s' | 'S'), KeyModifiers::ALT) => {
+                let next = self.tabs[self.active].sort.key.next();
+                self.sort_by(next);
+            }
+            (KeyCode::Char('r' | 'R'), KeyModifiers::ALT) => self.toggle_sort_order(),
+            (KeyCode::Char('/'), KeyModifiers::NONE) => self.start_filter(),
             (KeyCode::F(2), _) if self.transfer.is_none() => self.start_rename(),
             (KeyCode::F(7), _) if self.transfer.is_none() => {
                 self.start_input(InputAction::NewFolder, String::new());
@@ -1684,7 +2634,14 @@ impl Browser {
             (KeyCode::Delete, KeyModifiers::NONE) => self.trash_selection()?,
             (KeyCode::Delete, KeyModifiers::SHIFT) => self.request_delete(),
             (KeyCode::F(3), _) => self.toggle_split()?,
-            (KeyCode::F(9), _) => self.show_info = !self.show_info,
+            (KeyCode::F(9), _) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
+                self.show_info = !self.show_info;
+                if !self.show_info
+                    && self.tabs[self.active].view_mode != sort::ViewMode::Columns
+                {
+                    self.preview.clear();
+                }
+            }
             (KeyCode::Tab, KeyModifiers::NONE) if self.split.is_some() => {
                 if let Some(split) = &self.split {
                     self.switch_tab(split.other);
@@ -1692,17 +2649,7 @@ impl Browser {
             }
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => self.new_tab()?,
             (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
-                if self.tabs.len() == 1 {
-                    return Ok(self.transfer.is_none());
-                }
-                let next = self
-                    .split
-                    .take()
-                    .map_or(self.active.min(self.tabs.len() - 2), |split| {
-                        split.other - usize::from(split.other > self.active)
-                    });
-                self.tabs.remove(self.active);
-                self.switch_tab(next);
+                return Ok(self.close_tab(self.active));
             }
             (KeyCode::Tab | KeyCode::PageDown, KeyModifiers::CONTROL) => {
                 self.switch_tab((self.active + 1) % self.tabs.len());
@@ -1714,13 +2661,13 @@ impl Browser {
                 self.switch_tab(self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1));
             }
             (KeyCode::Char('l'), KeyModifiers::CONTROL) => self.edit_location(),
+            (KeyCode::Char('k'), KeyModifiers::CONTROL) => self.open_connect_dialog(),
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.bookmark_current(false)?,
             (KeyCode::Char('d'), KeyModifiers::ALT) => self.bookmark_current(true)?,
             (KeyCode::Char('e'), KeyModifiers::ALT) => self.release_current_device()?,
             (KeyCode::Char('e'), KeyModifiers::NONE) if self.tabs[self.active].trash => {
                 self.request_empty_trash()
             }
-
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => self.edit_search(),
             (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
                 self.start_input(InputAction::SelectPattern, String::new());
@@ -1746,9 +2693,29 @@ impl Browser {
             (KeyCode::Left, KeyModifiers::ALT) => self.history(true)?,
             (KeyCode::Right, KeyModifiers::ALT) => self.history(false)?,
             (KeyCode::Up, KeyModifiers::ALT) | (KeyCode::Backspace, _) => self.parent()?,
+            (KeyCode::PageUp | KeyCode::PageDown, modifiers) => {
+                let tab = &mut self.tabs[self.active];
+                let step = match tab.view_mode {
+                    sort::ViewMode::Icons => {
+                        (tab.tile_columns * tab.page_rows.max(1)) as isize
+                    }
+                    sort::ViewMode::Compact => {
+                        (tab.compact_rows * tab.compact_columns.max(1)) as isize
+                    }
+                    _ => tab.page_rows.max(1) as isize,
+                };
+                tab.move_cursor(
+                    if key.code == KeyCode::PageUp {
+                        -step
+                    } else {
+                        step
+                    },
+                    modifiers,
+                );
+            }
             (KeyCode::Up | KeyCode::Down, modifiers) => {
                 let tab = &mut self.tabs[self.active];
-                let step = if tab.icons {
+                let step = if tab.view_mode == sort::ViewMode::Icons {
                     tab.tile_columns as isize
                 } else {
                     1
@@ -1758,10 +2725,35 @@ impl Browser {
                     modifiers,
                 );
             }
-            (KeyCode::Left | KeyCode::Right, modifiers) if self.tabs[self.active].icons => {
-                self.tabs[self.active]
-                    .move_cursor(if key.code == KeyCode::Left { -1 } else { 1 }, modifiers);
-            }
+            (KeyCode::Left | KeyCode::Right, modifiers) => match self.tabs[self.active].view_mode {
+                sort::ViewMode::Icons => {
+                    self.tabs[self.active].move_cursor(
+                        if key.code == KeyCode::Left { -1 } else { 1 },
+                        modifiers,
+                    );
+                }
+                sort::ViewMode::Compact => {
+                    let tab = &mut self.tabs[self.active];
+                    let step = tab.compact_rows.max(1) as isize;
+                    tab.move_cursor(
+                        if key.code == KeyCode::Left { -step } else { step },
+                        modifiers,
+                    );
+                }
+                sort::ViewMode::Columns if modifiers.is_empty() => {
+                    if key.code == KeyCode::Left {
+                        self.parent()?;
+                    } else if self.tabs[self.active]
+                        .cursor
+                        .selected()
+                        .and_then(|i| self.tabs[self.active].entries.get(i))
+                        .is_some_and(|e| e.directory)
+                    {
+                        self.open()?;
+                    }
+                }
+                _ => {}
+            },
             (KeyCode::Home, modifiers) if !self.tabs[self.active].entries.is_empty() => {
                 self.tabs[self.active].select(0, modifiers)
             }
@@ -1776,7 +2768,83 @@ impl Browser {
     }
 
     fn mouse(&mut self, mouse: MouseEvent, areas: &Areas) -> io::Result<bool> {
-        if self.input.is_some() || self.tabs[self.active].mount_prompt.is_some() {
+        if self.connect_dialog.is_some() {
+            let point = Position::new(mouse.column, mouse.row);
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                if !areas.connect.dialog.contains(point) {
+                    self.connect_dialog = None;
+                    return Ok(false);
+                }
+                if areas.connect.cancel_button.contains(point) {
+                    self.connect_dialog = None;
+                    return Ok(false);
+                }
+                if areas.connect.connect_button.contains(point) {
+                    let action = self.connect_dialog.as_mut().map(connect::Dialog::try_submit);
+                    if let Some(connect::Action::Connect { uri, bookmark }) = action {
+                        match self.connect_to_server(uri, bookmark) {
+                            Ok(()) => self.connect_dialog = None,
+                            Err(error) => {
+                                if let Some(dialog) = &mut self.connect_dialog {
+                                    dialog.error = Some(error.to_string());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(false);
+                }
+                if let Some(dialog) = &mut self.connect_dialog {
+                    if let Some((_, proto)) = areas
+                        .connect
+                        .protocols
+                        .iter()
+                        .find(|(rect, _)| rect.contains(point))
+                    {
+                        dialog.protocol = *proto;
+                        dialog.focus = connect::Focus::Protocol;
+                        dialog.error = None;
+                    } else if let Some((_, focus)) = areas
+                        .connect
+                        .fields
+                        .iter()
+                        .find(|(rect, _)| rect.contains(point))
+                    {
+                        dialog.focus = *focus;
+                    } else if areas.connect.bookmark.contains(point) {
+                        dialog.bookmark = !dialog.bookmark;
+                        dialog.focus = connect::Focus::Bookmark;
+                    } else if areas.connect.recent_list.contains(point) {
+                        let idx = areas.connect.recent_first
+                            + usize::from(point.y - areas.connect.recent_list.y);
+                        if let Some(uri) = dialog.recent.get(idx).cloned() {
+                            let same = dialog.focus == connect::Focus::Recent
+                                && dialog.recent_selection == idx;
+                            dialog.recent_selection = idx;
+                            dialog.focus = connect::Focus::Recent;
+                            if same {
+                                let bookmark = dialog.bookmark;
+                                match self.connect_to_server(uri, bookmark) {
+                                    Ok(()) => self.connect_dialog = None,
+                                    Err(error) => {
+                                        if let Some(dialog) = &mut self.connect_dialog {
+                                            dialog.error = Some(error.to_string());
+                                        }
+                                    }
+                                }
+                            } else {
+                                dialog.load_uri(&uri);
+                                dialog.focus = connect::Focus::Recent;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
+        if self.input.is_some()
+            || self.bulk_rename.is_some()
+            || self.tabs[self.active].mount_prompt.is_some()
+        {
             return Ok(false);
         }
 
@@ -1844,6 +2912,16 @@ impl Browser {
                 }
                 return Ok(false);
             }
+            if areas.status_view_button.contains(point) {
+                let next = self.tabs[self.active].view_mode.next();
+                self.set_view_mode(next);
+                return Ok(false);
+            }
+            if areas.status_sort_button.contains(point) {
+                let next = self.tabs[self.active].sort.key.next();
+                self.sort_by(next);
+                return Ok(false);
+            }
         } else if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
             self.menu = None;
         } else if self.menu.is_some() {
@@ -1862,6 +2940,7 @@ impl Browser {
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.shell_focused = false;
+            self.tabs[self.active].filter_editing = false;
         }
         let pane = areas
             .panes
@@ -1882,9 +2961,23 @@ impl Browser {
         }
         let files = pane.map_or(Rect::default(), |pane| pane.rows);
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) if areas.tabs.contains(point) => {
+            MouseEventKind::Down(MouseButton::Left) if areas.new_tab_button.contains(point) => {
+                self.new_tab()?;
+            }
+            MouseEventKind::Down(MouseButton::Middle) if areas.tabs.contains(point) => {
                 let index = areas.first_tab + usize::from((point.x - areas.tabs.x) / TAB_WIDTH);
                 if index < self.tabs.len() && index < areas.first_tab + visible_tabs(areas.tabs) {
+                    return Ok(self.close_tab(index));
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if areas.tabs.contains(point) => {
+                let slot_offset = usize::from(point.x - areas.tabs.x);
+                let index = areas.first_tab + slot_offset / usize::from(TAB_WIDTH);
+                let within = slot_offset % usize::from(TAB_WIDTH);
+                if index < self.tabs.len() && index < areas.first_tab + visible_tabs(areas.tabs) {
+                    if self.tabs.len() > 1 && within >= usize::from(TAB_WIDTH) - 2 {
+                        return Ok(self.close_tab(index));
+                    }
                     self.switch_tab(index);
                 }
             }
@@ -1902,7 +2995,7 @@ impl Browser {
                 self.edit_search()
             }
             MouseEventKind::Down(MouseButton::Left) if areas.connect_server.contains(point) => {
-                self.start_input(InputAction::ConnectServer, String::new());
+                self.open_connect_dialog();
             }
             MouseEventKind::Down(MouseButton::Left) if areas.location.contains(point) => {
                 match areas
@@ -1927,7 +3020,6 @@ impl Browser {
                     _ => {}
                 }
             }
-
             MouseEventKind::Down(MouseButton::Left) if areas.places.contains(point) => {
                 let row = usize::from(point.y - areas.places.y);
                 if let Some(Some(target)) = areas.place_targets.get(row) {
@@ -1947,6 +3039,20 @@ impl Browser {
             MouseEventKind::ScrollDown if areas.places.contains(point) => {
                 self.sidebar_offset = (self.sidebar_offset + 3).min(areas.sidebar_scroll_limit);
             }
+            MouseEventKind::Down(MouseButton::Left)
+                if areas
+                    .sort_headers
+                    .iter()
+                    .any(|(rect, _)| rect.contains(point)) =>
+            {
+                if let Some((_, key)) = areas
+                    .sort_headers
+                    .iter()
+                    .find(|(rect, _)| rect.contains(point))
+                {
+                    self.sort_by(*key);
+                }
+            }
             MouseEventKind::Down(MouseButton::Right) if files.contains(point) => {
                 let index = Self::item_at(&self.tabs[self.active], files, point);
                 self.open_context(index, Some(point));
@@ -1954,6 +3060,7 @@ impl Browser {
             MouseEventKind::Down(MouseButton::Left)
                 if pane.is_some() && self.tabs[self.active].listing.is_none() =>
             {
+                self.manual_scroll = false;
                 if let Some(index) = Self::item_at(&self.tabs[self.active], files, point) {
                     self.tabs[self.active].select(index, mouse.modifiers);
                     let double_click = previous_click.is_some_and(|(previous, time)| {
@@ -1981,20 +3088,17 @@ impl Browser {
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if files.contains(point) => {
                 self.last_click = None;
+                self.manual_scroll = true;
                 let tab = &mut self.tabs[self.active];
-                let step = if tab.icons {
-                    tab.tile_columns as isize
-                } else {
-                    3
+                let step = match tab.view_mode {
+                    sort::ViewMode::Icons | sort::ViewMode::Compact => 1,
+                    _ => 3,
                 };
-                tab.move_cursor(
-                    if mouse.kind == MouseEventKind::ScrollUp {
-                        -step
-                    } else {
-                        step
-                    },
-                    KeyModifiers::CONTROL,
-                );
+                tab.scroll_viewport(if mouse.kind == MouseEventKind::ScrollUp {
+                    -step
+                } else {
+                    step
+                });
             }
             _ => {}
         }
@@ -2003,6 +3107,7 @@ impl Browser {
 }
 
 mod bookmarks;
+mod connect;
 mod desktop;
 mod devices;
 mod icon_font;
@@ -2011,6 +3116,7 @@ mod listing;
 mod menu;
 mod mount;
 mod open_with;
+mod ops;
 mod preview;
 mod remote;
 mod remote_transfer;
@@ -2018,6 +3124,7 @@ mod runtime;
 mod search;
 mod shell;
 mod sixel;
+mod sort;
 mod transfer;
 mod trash;
 use listing::Location;
@@ -2228,14 +3335,14 @@ mod tests {
         let mut browser = Browser::new(directory.path().to_path_buf()).unwrap();
         wait_for_listing(&mut browser);
         assert!(!browser.menu_command(menu::Command::NewFile).unwrap());
-        browser.input.as_mut().unwrap().text = "existing".into();
+        browser.input.as_mut().unwrap().buffer.set("existing".into());
         assert_eq!(
             browser.submit_input().unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read_to_string(existing).unwrap(), "keep");
 
-        browser.input.as_mut().unwrap().text = "new file".into();
+        browser.input.as_mut().unwrap().buffer.set("new file".into());
         browser.submit_input().unwrap();
         wait_for_listing(&mut browser);
         let tab = &browser.tabs[0];
@@ -2364,6 +3471,95 @@ mod tests {
         assert_eq!(browser.tabs[0].directory, original);
     }
 
+    #[test]
+    fn live_filter_narrows_entries_and_esc_restores_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha.rs", "beta.txt", "gamma.rs"] {
+            fs::write(dir.path().join(name), "hello").unwrap();
+        }
+        let mut browser = Browser::new(dir.path().to_path_buf()).unwrap();
+        wait_for_listing(&mut browser);
+        assert_eq!(browser.tabs[0].entries.len(), 3);
+
+        browser
+            .key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+            .unwrap();
+        for ch in ".rs".chars() {
+            browser
+                .key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert_eq!(browser.tabs[0].entries.len(), 2);
+        assert_eq!(browser.tabs[0].total_entries(), 3);
+
+        // Enter keeps the filter and returns focus to the listing.
+        browser
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(!browser.tabs[0].filter_editing);
+        assert_eq!(browser.tabs[0].entries.len(), 2);
+
+        // Esc clears the filter and restores all entries.
+        browser
+            .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(browser.tabs[0].entries.len(), 3);
+        assert!(browser.tabs[0].filter.is_none());
+    }
+
+    #[test]
+    fn sorting_and_undo_rename_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("small.txt"), "a").unwrap();
+        fs::write(dir.path().join("large.txt"), "0123456789").unwrap();
+        let mut browser = Browser::new(dir.path().to_path_buf()).unwrap();
+        wait_for_listing(&mut browser);
+
+        browser.sort_by(sort::SortKey::Size);
+        assert_eq!(browser.tabs[0].entries[0].name, "large.txt");
+        assert_eq!(browser.tabs[0].entries[1].name, "small.txt");
+
+        // Select large.txt and rename it, then Ctrl+Z to undo.
+        browser.tabs[0].select(0, KeyModifiers::NONE);
+        browser
+            .key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+            .unwrap();
+        // Cursor should be placed right before ".txt" (index 5).
+        assert_eq!(browser.input.as_ref().unwrap().buffer.cursor, 5);
+        browser.input.as_mut().unwrap().buffer.set("renamed.txt".into());
+        browser.submit_input().unwrap();
+        wait_for_listing(&mut browser);
+        assert!(dir.path().join("renamed.txt").is_file());
+
+        browser
+            .key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
+            .unwrap();
+        wait_for_listing(&mut browser);
+        assert!(dir.path().join("large.txt").is_file());
+        assert!(!dir.path().join("renamed.txt").exists());
+    }
+
+    #[test]
+    fn duplicate_creates_copy_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.md"), "content").unwrap();
+        let mut browser = Browser::new(dir.path().to_path_buf()).unwrap();
+        wait_for_listing(&mut browser);
+        browser.tabs[0].select(0, KeyModifiers::NONE);
+        browser.duplicate_selection().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while browser.transfer.is_some() {
+            assert!(Instant::now() < deadline);
+            browser.poll_transfer();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait_for_listing(&mut browser);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes (copy).md")).unwrap(),
+            "content"
+        );
+    }
+
     pub(crate) fn wait_for_listing(browser: &mut Browser) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while browser.tabs.iter().any(|tab| tab.listing.is_some()) {
@@ -2379,6 +3575,7 @@ mod tests {
                 name: index.to_string().into(),
                 directory: false,
                 metadata: None,
+                remote_size: None,
                 trashed: None,
                 remote_uri: None,
             })

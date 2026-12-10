@@ -28,9 +28,12 @@ impl Drop for Job {
     }
 }
 
+const MAX_SEARCH_RESULTS: usize = 50_000;
+const MAX_SEARCH_DEPTH: usize = 64;
+
 pub(crate) enum Update {
     Matches(Vec<Entry>),
-    Finished(io::Result<usize>),
+    Finished(io::Result<(usize, bool)>),
 }
 
 impl Search {
@@ -82,12 +85,14 @@ fn find(
     show_hidden: bool,
     cancel: &AtomicBool,
     mut send: impl FnMut(Vec<Entry>) -> bool,
-) -> io::Result<usize> {
+) -> io::Result<(usize, bool)> {
     let mut entries = Vec::new();
     let mut first = true;
     let mut last_batch = Instant::now();
     let mut directories = vec![fs::read_dir(root)?];
     let mut skipped = 0;
+    let mut total_matches = 0;
+    let mut truncated = false;
     while let Some(directory) = directories.last_mut() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -96,7 +101,7 @@ fn find(
             && (first || entries.len() >= 128 || last_batch.elapsed() >= Duration::from_millis(75))
         {
             if !send(std::mem::take(&mut entries)) {
-                return Ok(skipped);
+                return Ok((skipped, truncated));
             }
             first = false;
             last_batch = Instant::now();
@@ -118,14 +123,25 @@ fn find(
         }
         let path = item.path();
         if name.to_string_lossy().to_lowercase().contains(needle) {
+            if total_matches >= MAX_SEARCH_RESULTS {
+                truncated = true;
+                break;
+            }
             let relative = path.strip_prefix(root).map_err(io::Error::other)?;
             entries.push(Entry::from_path(relative.as_os_str().to_owned(), &path));
+            total_matches += 1;
         }
         match item.file_type() {
-            Ok(kind) if kind.is_dir() => match fs::read_dir(path) {
-                Ok(children) => directories.push(children),
-                Err(_) => skipped += 1,
-            },
+            Ok(kind) if kind.is_dir() => {
+                if directories.len() >= MAX_SEARCH_DEPTH {
+                    skipped += 1;
+                } else {
+                    match fs::read_dir(path) {
+                        Ok(children) => directories.push(children),
+                        Err(_) => skipped += 1,
+                    }
+                }
+            }
             Ok(_) => {}
             Err(_) => skipped += 1,
         }
@@ -133,7 +149,7 @@ fn find(
     if !entries.is_empty() && !cancel.load(Ordering::Relaxed) {
         send(entries);
     }
-    Ok(skipped)
+    Ok((skipped, truncated))
 }
 
 #[cfg(test)]

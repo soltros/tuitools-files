@@ -1,6 +1,14 @@
-use std::{collections::BTreeMap, env, ffi::OsStr, io, thread};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    env,
+    ffi::OsStr,
+    io,
+    process::Child,
+    rc::Rc,
+};
 
-use gio::glib::{MainLoop, variant::ToVariant};
+use gio::glib::{self, MainLoop, variant::ToVariant};
 
 use crate::{ghostty_command, launch_item, launch_location, listing::Location};
 
@@ -31,15 +39,19 @@ pub(crate) fn serve() -> io::Result<()> {
         .map_err(io::Error::other)?
         .lookup_interface(NAME)
         .expect("FileManager1 introspection defines its interface");
+    let children: Rc<RefCell<Vec<Child>>> = Rc::new(RefCell::new(Vec::new()));
+    let launch_children = Rc::clone(&children);
     let _registration = connection
         .register_object(PATH, &interface)
-        .method_call(|_, _, _, _, method, parameters, invocation| {
+        .method_call(move |_, _, _, _, method, parameters, invocation| {
             let result = parameters
                 .get::<(Vec<String>, String)>()
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "Expected URIs and startup ID")
                 })
-                .and_then(|(uris, startup_id)| launch(method, uris, &startup_id));
+                .and_then(|(uris, startup_id)| {
+                    launch(method, uris, &startup_id, &mut launch_children.borrow_mut())
+                });
             match result {
                 Ok(()) => invocation.return_value(None),
                 Err(error) => invocation.return_dbus_error(
@@ -76,11 +88,25 @@ pub(crate) fn serve() -> io::Result<()> {
         ));
     }
 
+    let reap_children = Rc::clone(&children);
+    glib::timeout_add_seconds_local(5, move || {
+        reap_children
+            .borrow_mut()
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        glib::ControlFlow::Continue
+    });
+
     MainLoop::new(None, false).run();
     Ok(())
 }
 
-fn launch(method: &str, uris: Vec<String>, startup_id: &str) -> io::Result<()> {
+fn launch(
+    method: &str,
+    uris: Vec<String>,
+    startup_id: &str,
+    children: &mut Vec<Child>,
+) -> io::Result<()> {
+    children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     let mut windows = BTreeMap::<Location, Vec<Location>>::new();
     for uri in uris {
         if !uri.contains("://") {
@@ -113,10 +139,8 @@ fn launch(method: &str, uris: Vec<String>, startup_id: &str) -> io::Result<()> {
                 .arg("--select")
                 .args(items.iter().map(Location::argument)),
         };
-        let mut child = command.spawn()?;
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
+        let child = command.spawn()?;
+        children.push(child);
     }
     Ok(())
 }

@@ -1,7 +1,9 @@
 use std::{
     env,
     io::{self, Read, Write},
+    net::Shutdown,
     num::NonZeroU16,
+    os::unix::net::UnixStream,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -19,6 +21,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
+mod pty_io;
+
 pub(crate) struct Shell {
     parser: Arc<Mutex<vt100::Parser>>,
     changed: Arc<AtomicBool>,
@@ -27,6 +31,7 @@ pub(crate) struct Shell {
     child: Option<Box<dyn Child + Send + Sync>>,
     master: Box<dyn MasterPty + Send>,
     size: PtySize,
+    close_io: UnixStream,
 }
 
 impl Shell {
@@ -42,8 +47,7 @@ impl Shell {
         let pair = native_pty_system()
             .openpty(size)
             .map_err(io::Error::other)?;
-        let mut reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let mut writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let (mut reader, mut writer, close_io) = pty_io::PtyIo::pair(pair.master.as_ref())?;
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 2000)));
         let changed = Arc::new(AtomicBool::new(true));
         let ended = Arc::new(AtomicBool::new(false));
@@ -65,7 +69,7 @@ impl Shell {
         );
         command.cwd(directory);
         command.env("TERM", "xterm-256color");
-        let mut child = pair
+        let child = pair
             .slave
             .spawn_command(command)
             .map_err(io::Error::other)?;
@@ -96,7 +100,7 @@ impl Shell {
                 output_changed.store(true, Ordering::Release);
             });
         if let Err(error) = reader_thread {
-            stop_child(child.as_mut());
+            reap_child(child);
             return Err(error);
         }
         Ok(Self {
@@ -107,6 +111,7 @@ impl Shell {
             child: Some(child),
             master: pair.master,
             size,
+            close_io,
         })
     }
 
@@ -258,24 +263,23 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take()
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
-            let _ = child.kill();
-            let _ = thread::Builder::new()
-                .name("pty-reap".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+        let _ = self.close_io.shutdown(Shutdown::Both);
+        if let Some(child) = self.child.take() {
+            reap_child(child);
         }
     }
 }
 
-fn stop_child(child: &mut (dyn Child + Send + Sync)) {
-    if matches!(child.try_wait(), Ok(None)) {
-        let _ = child.kill();
-        let _ = child.wait();
+fn reap_child(mut child: Box<dyn Child + Send + Sync>) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
     }
+    let _ = thread::Builder::new()
+        .name("pty-reap".into())
+        .spawn(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
 }
 
 fn color(color: vt100::Color) -> Color {

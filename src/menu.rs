@@ -1,6 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Position;
 
+use crate::sort::{SortKey, ViewMode};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Menu {
     File,
@@ -23,7 +25,7 @@ pub(crate) enum Context {
     TrashFolder,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
     Key(KeyCode, KeyModifiers),
     Home,
@@ -32,9 +34,28 @@ pub(crate) enum Command {
     Trash,
     Shortcuts,
     Text,
+    Separator,
     ShowInfo,
     OpenWith,
     NewFile,
+    Duplicate,
+    CopyPath,
+    CreateSymlink,
+    ToggleExecutable,
+    Compress,
+    Extract,
+    OpenTerminalHere,
+    BulkRename,
+    Undo,
+    InvertSelection,
+    CopyToOtherPane,
+    MoveToOtherPane,
+    SetView(ViewMode),
+    ToggleIcons,
+    SortBy(SortKey),
+    ToggleSortOrder,
+    ToggleDirsFirst,
+    StartFilter,
 }
 
 pub(crate) struct Item {
@@ -69,6 +90,14 @@ const fn item(label: &'static str, shortcut: &'static str, command: Command) -> 
     }
 }
 
+const fn sep() -> Item {
+    Item {
+        label: "",
+        shortcut: "",
+        command: Command::Separator,
+    }
+}
+
 pub(crate) const BAR: [(Menu, &str); 6] = [
     (Menu::File, "File"),
     (Menu::Edit, "Edit"),
@@ -86,29 +115,60 @@ const FILE_ITEMS: &[Item] = &[
     key("New folder", "F7", F(7), NONE),
     item("New empty file…", "", Command::NewFile),
     item("Open With…", "", Command::OpenWith),
+    item("Open in Terminal", "", Command::OpenTerminalHere),
+    sep(),
+    item("Compress to .tar.gz…", "", Command::Compress),
+    item("Extract archive here", "", Command::Extract),
+    sep(),
     key("Close tab", "Ctrl+W", Char('w'), CTRL),
     key("Quit", "Q", Char('q'), NONE),
 ];
 
 const EDIT_ITEMS: &[Item] = &[
+    item("Undo", "Ctrl+Z", Command::Undo),
+    sep(),
     key("Cut", "Ctrl+X", Char('x'), CTRL),
     key("Copy", "Ctrl+C", Char('c'), CTRL),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
+    item("Duplicate", "Ctrl+Shift+D", Command::Duplicate),
+    item("Copy path", "Ctrl+Shift+C", Command::CopyPath),
+    item("Create symlink…", "", Command::CreateSymlink),
+    sep(),
+    item("Copy to other pane", "", Command::CopyToOtherPane),
+    item("Move to other pane", "", Command::MoveToOtherPane),
+    sep(),
     key("Select all", "Ctrl+A", Char('a'), CTRL),
+    item("Invert selection", "", Command::InvertSelection),
     key("Select by Pattern…", "Ctrl+S", Char('s'), CTRL),
-    key("Rename", "F2", F(2), NONE),
+    sep(),
+    key("Rename / Bulk rename", "F2", F(2), NONE),
+    item("Bulk rename…", "", Command::BulkRename),
     key("Move to Trash", "Delete", Delete, NONE),
     key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     key("Restore from Trash", "R", Char('r'), NONE),
 ];
 
 const VIEW_ITEMS: &[Item] = &[
-    key("Icons", "Alt+1", Char('1'), ALT),
-    key("Details", "Alt+2", Char('2'), ALT),
+    item("Icons", "Alt+1", Command::SetView(ViewMode::Icons)),
+    item("Details", "Alt+2", Command::SetView(ViewMode::Details)),
+    item("Compact", "Alt+3", Command::SetView(ViewMode::Compact)),
+    item("Plain (icon-less)", "Alt+4", Command::SetView(ViewMode::Plain)),
+    item("Columns (Miller)", "Alt+5", Command::SetView(ViewMode::Columns)),
+    sep(),
+    item("Show icons", "Alt+I", Command::ToggleIcons),
+    key("Show hidden files", "Ctrl+H", Char('h'), CTRL),
+    item("Filter current folder", "/", Command::StartFilter),
+    sep(),
+    item("Sort by Name", "", Command::SortBy(SortKey::Name)),
+    item("Sort by Size", "", Command::SortBy(SortKey::Size)),
+    item("Sort by Modified", "", Command::SortBy(SortKey::Modified)),
+    item("Sort by Type", "", Command::SortBy(SortKey::Extension)),
+    item("Reverse sort order", "Alt+R", Command::ToggleSortOrder),
+    item("Folders first", "", Command::ToggleDirsFirst),
+    sep(),
     key("Toggle Info", "F9", F(9), NONE),
     key("Toggle Split", "F3", F(3), NONE),
     key("Toggle Terminal", "F4", F(4), NONE),
-    key("Show or hide hidden files", "Ctrl+H", Char('h'), CTRL),
     key("Refresh", "F5", F(5), NONE),
 ];
 
@@ -119,9 +179,11 @@ const GO_ITEMS: &[Item] = &[
     item("Home", "", Command::Home),
     key("Open location", "Ctrl+L", Char('l'), CTRL),
     key("Search files", "Ctrl+F", Char('f'), CTRL),
+    item("Filter folder", "/", Command::StartFilter),
+    sep(),
     item("Trash", "", Command::Trash),
     item("Browse Network", "", Command::Network),
-    item("Connect to Server…", "", Command::ConnectServer),
+    item("Connect to Server…", "Ctrl+K", Command::ConnectServer),
 ];
 
 const BOOKMARKS_ITEMS: &[Item] = &[
@@ -132,11 +194,18 @@ const BOOKMARKS_ITEMS: &[Item] = &[
 const HELP_ITEMS: &[Item] = &[item("Keyboard shortcuts", "", Command::Shortcuts)];
 
 const SHORTCUTS_ITEMS: &[Item] = &[
-    item("Open menu bar", "F10", Command::Text),
-    item("Extend selection", "Shift+Arrow", Command::Text),
+    item("Views (Icons/Det/Cmp/Plain/Col)", "Alt+1..5", Command::Text),
+    item("Toggle icons on/off", "Alt+I", Command::Text),
+    item("Quick filter folder", "/", Command::Text),
+    item("Cycle sort / Reverse", "Alt+S / Alt+R", Command::Text),
+    item("Duplicate / Copy path", "Ctrl+Shift+D/C", Command::Text),
+    item("Undo last action", "Ctrl+Z", Command::Text),
+    item("Rename / Bulk rename", "F2", Command::Text),
+    item("Quick Info preview", "Space / F9", Command::Text),
+    item("Split / Terminal / Focus", "F3 / F4 / F6", Command::Text),
     item("Switch tabs", "Ctrl+PgUp/Dn", Command::Text),
-    item("Switch terminal focus", "F6", Command::Text),
-    item("Dismiss menu", "Esc", Command::Text),
+    item("Connect to Server", "Ctrl+K", Command::Text),
+    item("Open menu bar / Context", "F10 / Shift+F10", Command::Text),
 ];
 
 const LOCAL_ITEM: &[Item] = &[
@@ -144,33 +213,47 @@ const LOCAL_ITEM: &[Item] = &[
     item("Open With…", "", Command::OpenWith),
     key("Cut", "Ctrl+X", Char('x'), CTRL),
     key("Copy", "Ctrl+C", Char('c'), CTRL),
+    item("Duplicate", "Ctrl+Shift+D", Command::Duplicate),
+    item("Copy path", "Ctrl+Shift+C", Command::CopyPath),
+    item("Create symlink…", "", Command::CreateSymlink),
+    sep(),
     key("Rename", "F2", F(2), NONE),
+    item("Toggle executable", "", Command::ToggleExecutable),
+    item("Compress to .tar.gz…", "", Command::Compress),
+    item("Extract archive here", "", Command::Extract),
+    item("Open in Terminal", "", Command::OpenTerminalHere),
+    sep(),
     key("Move to Trash", "Delete", Delete, NONE),
     key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
-    item("Show Info", "", Command::ShowInfo),
+    item("Show Info", "F9", Command::ShowInfo),
 ];
 
 const REMOTE_ITEM: &[Item] = &[
-    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
-    key("Rename", "F2", F(2), NONE),
     key("Open", "Enter", Enter, NONE),
     item("Open With…", "", Command::OpenWith),
     key("Cut", "Ctrl+X", Char('x'), CTRL),
     key("Copy", "Ctrl+C", Char('c'), CTRL),
-    item("Show Info", "", Command::ShowInfo),
+    item("Copy address", "Ctrl+Shift+C", Command::CopyPath),
+    key("Rename", "F2", F(2), NONE),
+    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
+    item("Show Info", "F9", Command::ShowInfo),
 ];
 
 const TRASHED_ITEM: &[Item] = &[
-    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     key("Restore", "R", Char('r'), NONE),
+    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     key("Empty Trash…", "E", Char('e'), NONE),
-    item("Show Info", "", Command::ShowInfo),
+    item("Show Info", "F9", Command::ShowInfo),
 ];
 
 const LOCAL_FOLDER: &[Item] = &[
     key("New folder", "F7", F(7), NONE),
     item("New empty file…", "", Command::NewFile),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
+    item("Copy folder path", "Ctrl+Shift+C", Command::CopyPath),
+    sep(),
+    item("Open in Terminal", "F4", Command::OpenTerminalHere),
+    item("Filter folder", "/", Command::StartFilter),
     key("Search files", "Ctrl+F", Char('f'), CTRL),
     key("Refresh", "F5", F(5), NONE),
 ];
@@ -179,6 +262,7 @@ const REMOTE_FOLDER: &[Item] = &[
     key("New folder", "F7", F(7), NONE),
     item("New empty file…", "", Command::NewFile),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
+    item("Copy address", "Ctrl+Shift+C", Command::CopyPath),
     key("Refresh", "F5", F(5), NONE),
 ];
 
@@ -189,7 +273,7 @@ const TRASH_FOLDER: &[Item] = &[
 
 impl Menu {
     pub(crate) fn from_letter(ch: char) -> Option<Self> {
-        match ch {
+        match ch.to_ascii_lowercase() {
             'f' => Some(Self::File),
             'v' => Some(Self::View),
             'g' => Some(Self::Go),
@@ -244,6 +328,7 @@ impl Open {
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<Command> {
+        let items = self.menu.items();
         match key.code {
             KeyCode::Left if !matches!(self.menu, Menu::Context(_)) => {
                 *self = Self::new(self.menu.neighbor(-1))
@@ -251,15 +336,32 @@ impl Open {
             KeyCode::Right if !matches!(self.menu, Menu::Context(_)) => {
                 *self = Self::new(self.menu.neighbor(1))
             }
-            KeyCode::Up => self.selection = self.selection.saturating_sub(1),
-            KeyCode::Down => self.selection = (self.selection + 1).min(self.menu.items().len() - 1),
+            KeyCode::Up => {
+                let mut next = self.selection;
+                while next > 0 {
+                    next -= 1;
+                    if items[next].command != Command::Separator {
+                        self.selection = next;
+                        break;
+                    }
+                }
+            }
+            KeyCode::Down => {
+                let mut next = self.selection;
+                while next + 1 < items.len() {
+                    next += 1;
+                    if items[next].command != Command::Separator {
+                        self.selection = next;
+                        break;
+                    }
+                }
+            }
             KeyCode::Home => self.selection = 0,
-            KeyCode::End => self.selection = self.menu.items().len() - 1,
+            KeyCode::End => self.selection = items.len().saturating_sub(1),
             KeyCode::Enter => {
-                return self
-                    .menu
-                    .items()
+                return items
                     .get(self.selection)
+                    .filter(|item| item.command != Command::Separator)
                     .map(|item| item.command);
             }
             _ => {}

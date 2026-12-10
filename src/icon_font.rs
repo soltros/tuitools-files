@@ -18,6 +18,9 @@ use ratatui::{
 
 use crate::{kitty_graphics, sixel};
 
+const MAX_IMAGE_CACHE_ENTRIES: usize = 256;
+const MAX_MASK_CACHE_ENTRIES: usize = 256;
+
 pub(crate) const ROWS: usize = 4;
 const WIDTH: usize = 8;
 const HEIGHT: usize = ROWS * 2;
@@ -130,6 +133,12 @@ impl IconFont {
                 return false;
             }
             let (width, height) = self.kitty_size;
+            if self.kitty_icons.len() >= MAX_IMAGE_CACHE_ENTRIES
+                && !self.kitty_icons.contains_key(&(glyph, foreground))
+            {
+                let _ = kitty.clear();
+                self.kitty_icons.clear();
+            }
             let id = *self
                 .kitty_icons
                 .entry((glyph, foreground))
@@ -165,6 +174,10 @@ impl IconFont {
         let width = usize::from(cell_width * sixel::COLUMNS);
         let height = usize::from(cell_height) * ROWS;
         let key = (glyph, foreground, background);
+        if self.image_cache.len() >= MAX_IMAGE_CACHE_ENTRIES && !self.image_cache.contains_key(&key)
+        {
+            self.image_cache.clear();
+        }
         let Some(data) = self
             .image_cache
             .entry(key)
@@ -201,6 +214,9 @@ impl IconFont {
         foreground: Color,
         background: Color,
     ) -> Option<Vec<Line<'static>>> {
+        if self.masks.len() >= MAX_MASK_CACHE_ENTRIES && !self.masks.contains_key(&glyph) {
+            self.masks.clear();
+        }
         let mask = self
             .masks
             .entry(glyph)

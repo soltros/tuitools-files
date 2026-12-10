@@ -25,13 +25,18 @@ pub(crate) fn list(uri: &str, show_hidden: bool, cancel: &Cancellable) -> io::Re
             || files.child(&info).uri().to_string(),
             |target| target.to_string(),
         );
+        let directory = matches!(
+            info.file_type(),
+            FileType::Directory | FileType::Mountable | FileType::Shortcut
+        );
+        let remote_size = (!directory)
+            .then(|| info.size())
+            .and_then(|size| u64::try_from(size).ok());
         entries.push(Entry {
             name: info.display_name().as_str().into(),
-            directory: matches!(
-                info.file_type(),
-                FileType::Directory | FileType::Mountable | FileType::Shortcut
-            ),
+            directory,
             metadata: None,
+            remote_size,
             trashed: None,
             remote_uri: Some(address),
         });

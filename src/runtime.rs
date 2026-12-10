@@ -101,7 +101,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         let busy = browser.tabs.iter().any(|tab| {
             tab.listing.is_some() || tab.search.as_ref().is_some_and(|search| search.running())
         }) || browser.transfer.is_some()
-            || !browser.children.is_empty()
+            || browser.has_recent_launch()
             || font_request.is_some()
             || browser.preview.pending()
             || browser.device_busy

@@ -13,7 +13,12 @@ fn file(location: &Location) -> File {
     }
 }
 
-pub(crate) fn transfer(mode: Mode, source: &Location, destination: &Location) -> io::Result<()> {
+pub(crate) fn transfer(
+    mode: Mode,
+    source: &Location,
+    destination: &Location,
+    cancel: &Cancellable,
+) -> io::Result<()> {
     let source = file(source);
     let destination = file(destination);
     let name = source
@@ -26,9 +31,8 @@ pub(crate) fn transfer(mode: Mode, source: &Location, destination: &Location) ->
             "Cannot transfer an item into itself",
         ));
     }
-    let cancel = Cancellable::NONE;
     let query = FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
-    match target.query_info("standard::type,standard::size", query, cancel) {
+    match target.query_info("standard::type,standard::size", query, Some(cancel)) {
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -40,17 +44,26 @@ pub(crate) fn transfer(mode: Mode, source: &Location, destination: &Location) ->
     }
     if mode == Mode::Move {
         return source
-            .move_(&target, FileCopyFlags::NOFOLLOW_SYMLINKS, cancel, None)
+            .move_(&target, FileCopyFlags::NOFOLLOW_SYMLINKS, Some(cancel), None)
             .map_err(io::Error::other);
     }
 
     let staging_name = format!(".tuitools-copy-{}", gio::glib::uuid_string_random());
     let staging = destination.child(&staging_name);
-    staging.make_directory(cancel).map_err(io::Error::other)?;
+    staging
+        .make_directory(Some(cancel))
+        .map_err(io::Error::other)?;
     let staged = staging.child("item");
-    let result = copy_tree(&source, &staged, &staging_name)
-        .and_then(|()| staged.move_(&target, FileCopyFlags::NO_FALLBACK_FOR_MOVE, cancel, None));
-    let cleanup = delete_tree(&staging, true);
+    let result = copy_tree(&source, &staged, &staging_name, cancel).and_then(|()| {
+        staged.move_(
+            &target,
+            FileCopyFlags::NO_FALLBACK_FOR_MOVE,
+            Some(cancel),
+            None,
+        )
+    });
+    // Cleanup staging directory even if cancelled so partial copies are not left behind.
+    let cleanup = delete_tree(&staging, true, Cancellable::NONE);
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(io::Error::other(error)),
@@ -63,22 +76,26 @@ pub(crate) fn transfer(mode: Mode, source: &Location, destination: &Location) ->
     }
 }
 
-fn copy_tree(source: &File, target: &File, staging_name: &str) -> Result<(), gio::glib::Error> {
-    let cancel = Cancellable::NONE;
+fn copy_tree(
+    source: &File,
+    target: &File,
+    staging_name: &str,
+    cancel: &Cancellable,
+) -> Result<(), gio::glib::Error> {
     let query = FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
     let root_type = source
-        .query_info("standard::type,standard::size", query, cancel)?
+        .query_info("standard::type,standard::size", query, Some(cancel))?
         .file_type();
     let mut stack = vec![(source.clone(), target.clone(), root_type)];
     while let Some((source, target, kind)) = stack.pop() {
         if kind == FileType::Directory {
-            target.make_directory(cancel)?;
+            target.make_directory(Some(cancel))?;
             let children = source.enumerate_children(
                 "standard::name,standard::type,standard::size",
                 query,
-                cancel,
+                Some(cancel),
             )?;
-            while let Some(info) = children.next_file(cancel)? {
+            while let Some(info) = children.next_file(Some(cancel))? {
                 let name = info.name();
                 if name.as_os_str() == staging_name {
                     return Err(gio::glib::Error::new(
@@ -89,7 +106,7 @@ fn copy_tree(source: &File, target: &File, staging_name: &str) -> Result<(), gio
                 stack.push((children.child(&info), target.child(name), info.file_type()));
             }
         } else if matches!(kind, FileType::Regular | FileType::SymbolicLink) {
-            source.copy(&target, FileCopyFlags::NOFOLLOW_SYMLINKS, cancel, None)?;
+            source.copy(&target, FileCopyFlags::NOFOLLOW_SYMLINKS, Some(cancel), None)?;
         } else {
             return Err(gio::glib::Error::new(
                 IOErrorEnum::NotSupported,
@@ -100,16 +117,19 @@ fn copy_tree(source: &File, target: &File, staging_name: &str) -> Result<(), gio
     Ok(())
 }
 
-pub(crate) fn delete(location: &Location) -> io::Result<()> {
+pub(crate) fn delete(location: &Location, cancel: &Cancellable) -> io::Result<()> {
     let target = file(location);
     let directory = target
-        .query_file_type(FileQueryInfoFlags::NOFOLLOW_SYMLINKS, Cancellable::NONE)
+        .query_file_type(FileQueryInfoFlags::NOFOLLOW_SYMLINKS, Some(cancel))
         == FileType::Directory;
-    delete_tree(&target, directory).map_err(io::Error::other)
+    delete_tree(&target, directory, Some(cancel)).map_err(io::Error::other)
 }
 
-fn delete_tree(root: &File, directory: bool) -> Result<(), gio::glib::Error> {
-    let cancel = Cancellable::NONE;
+fn delete_tree(
+    root: &File,
+    directory: bool,
+    cancel: Option<&Cancellable>,
+) -> Result<(), gio::glib::Error> {
     let mut stack = vec![(root.clone(), directory, false)];
     while let Some((file, directory, visited)) = stack.pop() {
         if directory && !visited {
@@ -151,7 +171,8 @@ mod tests {
 
         let source_location = Location::Local(source.clone());
         let destination_location = Location::Remote(File::for_path(&destination).uri().to_string());
-        transfer(Mode::Copy, &source_location, &destination_location).unwrap();
+        let cancel = Cancellable::new();
+        transfer(Mode::Copy, &source_location, &destination_location, &cancel).unwrap();
         let copied = destination.join("source");
         assert_eq!(
             fs::read_to_string(copied.join("nested/report")).unwrap(),
@@ -163,7 +184,8 @@ mod tests {
         );
 
         fs::write(source.join("new"), "new file").unwrap();
-        let error = transfer(Mode::Copy, &source_location, &destination_location).unwrap_err();
+        let error =
+            transfer(Mode::Copy, &source_location, &destination_location, &cancel).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(!copied.join("new").exists());
         assert_eq!(fs::read_dir(destination).unwrap().count(), 1);
@@ -179,14 +201,15 @@ mod tests {
         fs::write(destination.join("report"), "existing").unwrap();
         let source_location = Location::Remote(File::for_path(&source).uri().to_string());
         let destination_location = Location::Local(destination.clone());
-        assert!(transfer(Mode::Move, &source_location, &destination_location).is_err());
+        let cancel = Cancellable::new();
+        assert!(transfer(Mode::Move, &source_location, &destination_location, &cancel).is_err());
         assert_eq!(fs::read_to_string(&source).unwrap(), "incoming");
         assert_eq!(
             fs::read_to_string(destination.join("report")).unwrap(),
             "existing"
         );
         fs::rename(destination.join("report"), destination.join("old")).unwrap();
-        transfer(Mode::Move, &source_location, &destination_location).unwrap();
+        transfer(Mode::Move, &source_location, &destination_location, &cancel).unwrap();
         assert!(!source.exists());
         assert_eq!(
             fs::read_to_string(destination.join("report")).unwrap(),
