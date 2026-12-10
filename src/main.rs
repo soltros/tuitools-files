@@ -220,10 +220,10 @@ struct Browser {
 impl Browser {
     #[cfg(test)]
     fn new(directory: PathBuf) -> io::Result<Self> {
-        Self::start(directory, BTreeSet::new())
+        Self::start(Location::Local(directory), BTreeSet::new(), false)
     }
 
-    fn start(directory: PathBuf, reveal: BTreeSet<OsString>) -> io::Result<Self> {
+    fn start(target: Location, reveal: BTreeSet<OsString>, show_hidden: bool) -> io::Result<Self> {
         let mut places = Vec::new();
         if let Some(home) = env::home_dir() {
             places.push(("Home", home.clone()));
@@ -242,20 +242,17 @@ impl Browser {
             }
         }
         places.push(("File System", PathBuf::from("/")));
-        let show_hidden = reveal
-            .iter()
-            .any(|name| name.as_encoded_bytes().starts_with(b"."));
         let action = if reveal.is_empty() {
             listing::Action::Refresh(None)
         } else {
             listing::Action::Reveal(reveal)
         };
-        let mut tab = Tab::new(directory.clone(), Vec::new(), show_hidden);
-        tab.listing = Some(listing::Job::start(
-            Location::Local(directory),
-            action,
-            show_hidden,
-        )?);
+        let directory = match &target {
+            Location::Local(path) => path.clone(),
+            Location::Remote(_) => env::current_dir()?,
+        };
+        let mut tab = Tab::new(directory, Vec::new(), show_hidden);
+        tab.listing = Some(listing::Job::start(target, action, show_hidden)?);
         let (bookmarks, status) = match bookmarks::load() {
             Ok(bookmarks) => (bookmarks, None),
             Err(error) => (
@@ -559,7 +556,9 @@ impl Browser {
                         .entries
                         .iter()
                         .enumerate()
-                        .filter_map(|(index, entry)| names.contains(&entry.name).then_some(index))
+                        .filter_map(|(index, entry)| {
+                            names.contains(entry.identity()).then_some(index)
+                        })
                         .collect();
                     let first = tab.selected.first().copied();
                     tab.cursor.select(first);
@@ -1883,15 +1882,51 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
     }
 }
 
-fn local_launch_path(argument: &OsStr) -> io::Result<PathBuf> {
+fn launch_location(argument: &OsStr) -> io::Result<Location> {
     use gio::prelude::FileExt;
 
-    if let Some(uri) = argument.to_str().filter(|text| text.starts_with("file://")) {
-        return gio::File::for_uri(uri).path().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Expected a local file URI")
+    if let Some(uri) = argument.to_str().filter(|text| {
+        text.split_once("://")
+            .is_some_and(|(scheme, _)| !scheme.contains('/'))
+    }) {
+        if !bookmarks::is_safe_location_uri(uri) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an escaped URI without an embedded password",
+            ));
+        }
+        let file = gio::File::for_uri(uri);
+        return Ok(match file.path() {
+            Some(path) => Location::Local(path),
+            None => Location::Remote(file.uri().to_string()),
         });
     }
-    std::path::absolute(argument)
+    std::path::absolute(argument).map(Location::Local)
+}
+
+fn launch_item(location: &Location) -> io::Result<(Location, OsString, bool)> {
+    use gio::prelude::FileExt;
+
+    let no_parent = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Requested item must have a parent folder and a name",
+        )
+    };
+    let (parent, identity, name) = match location {
+        Location::Local(path) => {
+            let parent = path.parent().ok_or_else(no_parent)?.canonicalize()?;
+            let name = path.file_name().ok_or_else(no_parent)?.to_os_string();
+            (Location::Local(parent), name.clone(), name)
+        }
+        Location::Remote(uri) => {
+            let file = gio::File::for_uri(uri);
+            let parent = file.parent().ok_or_else(no_parent)?;
+            let name = file.basename().ok_or_else(no_parent)?.into_os_string();
+            (Location::Remote(parent.uri().to_string()), uri.into(), name)
+        }
+    };
+    Ok((parent, identity, name.as_encoded_bytes().starts_with(b".")))
 }
 
 fn ghostty_command(executable: &Path) -> Command {
@@ -1944,13 +1979,15 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let mut reveal = BTreeSet::new();
+    let mut show_hidden = false;
+    let targets = targets
+        .iter()
+        .map(|arg| launch_location(arg))
+        .collect::<io::Result<Vec<_>>>()?;
     let directory = if select {
         let mut parent = None;
         for target in &targets {
-            let path = local_launch_path(target)?;
-            let folder = path.parent().ok_or_else(invalid)?;
-            let name = path.file_name().ok_or_else(invalid)?;
-            let folder = folder.canonicalize()?;
+            let (folder, identity, hidden) = launch_item(target)?;
             if parent.as_ref().is_some_and(|previous| previous != &folder) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1958,13 +1995,14 @@ fn main() -> io::Result<()> {
                 ));
             }
             parent = Some(folder);
-            reveal.insert(name.to_os_string());
+            reveal.insert(identity);
+            show_hidden |= hidden;
         }
         parent.ok_or_else(invalid)?
     } else {
         match targets.as_slice() {
-            [] => env::current_dir()?,
-            [target] => local_launch_path(target)?,
+            [] => Location::Local(env::current_dir()?),
+            [target] => target.clone(),
             _ => return Err(invalid()),
         }
     };
@@ -1972,18 +2010,14 @@ fn main() -> io::Result<()> {
         let executable = env::current_exe()?;
         let mut launch_arguments = Vec::new();
         if select {
-            launch_arguments.push(OsString::from(if properties {
+            launch_arguments.push(OsStr::new(if properties {
                 "--properties"
             } else {
                 "--select"
             }));
-            launch_arguments.extend(
-                reveal
-                    .iter()
-                    .map(|name| directory.join(name).into_os_string()),
-            );
+            launch_arguments.extend(targets.iter().map(Location::argument));
         } else {
-            launch_arguments.push(directory.into_os_string());
+            launch_arguments.push(directory.argument());
         }
         let error = ghostty_command(&executable).args(launch_arguments).exec();
         return Err(io::Error::new(
@@ -1991,7 +2025,7 @@ fn main() -> io::Result<()> {
             format!("Could not launch Ghostty: {error}"),
         ));
     }
-    let mut browser = Browser::start(directory, reveal)?;
+    let mut browser = Browser::start(directory, reveal, show_hidden)?;
     browser.show_info = properties;
     let mut terminal = ratatui::try_init()?;
     let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)
@@ -2012,10 +2046,12 @@ mod tests {
             fs::write(directory.path().join(name), "").unwrap();
         }
         let uri = format!("file://{}/.hidden%20file", directory.path().display());
-        let hidden = local_launch_path(OsStr::new(&uri)).unwrap();
+        let (folder, hidden, show_hidden) =
+            launch_item(&launch_location(OsStr::new(&uri)).unwrap()).unwrap();
         let mut browser = Browser::start(
-            directory.path().to_path_buf(),
-            BTreeSet::from([hidden.file_name().unwrap().into(), "wanted".into()]),
+            folder,
+            BTreeSet::from([hidden, "wanted".into()]),
+            show_hidden,
         )
         .unwrap();
         wait_for_listing(&mut browser);

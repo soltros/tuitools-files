@@ -1,8 +1,8 @@
-use std::{collections::BTreeMap, env, ffi::OsStr, io, path::PathBuf, thread};
+use std::{collections::BTreeMap, env, ffi::OsStr, io, thread};
 
 use gio::glib::{MainLoop, variant::ToVariant};
 
-use crate::{ghostty_command, local_launch_path};
+use crate::{ghostty_command, launch_item, launch_location, listing::Location};
 
 const NAME: &str = "org.freedesktop.FileManager1";
 const PATH: &str = "/org/freedesktop/FileManager1";
@@ -81,31 +81,20 @@ pub(crate) fn serve() -> io::Result<()> {
 }
 
 fn launch(method: &str, uris: Vec<String>, startup_id: &str) -> io::Result<()> {
-    let mut windows = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    let mut windows = BTreeMap::<Location, Vec<Location>>::new();
     for uri in uris {
-        if !uri.starts_with("file://") {
+        if !uri.contains("://") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Expected a local file URI",
+                "Expected a URI",
             ));
         }
-        let path = local_launch_path(OsStr::new(&uri))?;
+        let location = launch_location(OsStr::new(&uri))?;
         if method == "ShowFolders" {
-            windows.entry(path).or_default();
+            windows.entry(location).or_default();
         } else {
-            let parent = path
-                .parent()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Requested item has no parent folder",
-                    )
-                })?
-                .canonicalize()?;
-            let path = parent.join(path.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Requested item has no name")
-            })?);
-            windows.entry(parent).or_default().push(path);
+            let (parent, _, _) = launch_item(&location)?;
+            windows.entry(parent).or_default().push(location);
         }
     }
 
@@ -116,9 +105,13 @@ fn launch(method: &str, uris: Vec<String>, startup_id: &str) -> io::Result<()> {
             command.env("DESKTOP_STARTUP_ID", startup_id);
         }
         match method {
-            "ShowFolders" => command.arg(folder),
-            "ShowItemProperties" => command.arg("--properties").args(items),
-            _ => command.arg("--select").args(items),
+            "ShowFolders" => command.arg(folder.argument()),
+            "ShowItemProperties" => command
+                .arg("--properties")
+                .args(items.iter().map(Location::argument)),
+            _ => command
+                .arg("--select")
+                .args(items.iter().map(Location::argument)),
         };
         let mut child = command.spawn()?;
         thread::spawn(move || {

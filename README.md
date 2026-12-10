@@ -14,7 +14,7 @@ For a dedicated Ghostty window with no terminal padding or decorations:
 cargo run -- --ghostty-window ~/Downloads
 ```
 
-Pass a local directory or omit it to start in the current directory. Files open in their desktop-associated applications through `xdg-open`. Use `--select ITEM [ITEM ...]` in place of the directory to open the parent folder and select specific items. The items must share a parent. Local paths and `file://` URIs are accepted.
+Pass a local directory or GVfs URI, or omit it to start in the current directory. Files open in their desktop-associated applications through `xdg-open`. Use `--select ITEM [ITEM ...]` in place of the directory to open the parent folder and select specific items. The items must share a parent. Local paths, `file://` URIs, and GVfs URIs are accepted.
 
 | Input | Action |
 | --- | --- |
@@ -72,7 +72,7 @@ The embedded shell starts in the current folder and stays running when hidden. E
 ## Desktop integration
 
 With Ghostty on your desktop session’s PATH, install Files and register it for
-local folder opens and FileManager1 requests. The example assumes Cargo's
+folder opens and FileManager1 requests. The example assumes Cargo's
 default installation directory.
 
 ```sh
@@ -96,7 +96,7 @@ EOF_SERVICE
 xdg-mime default io.github.soltros.TuitoolsFiles.desktop inode/directory
 ```
 
-FileManager1 opens local folders, reveals local items grouped by parent, and
-opens the Info sidebar for local item properties. An existing file manager that
+FileManager1 opens folders, reveals items grouped by parent, and opens the Info
+sidebar for item properties. It accepts local and GVfs URIs. An existing file manager that
 owns the FileManager1 name continues to receive requests until it releases the
 name. The directory MIME default and D-Bus activation are configured separately.

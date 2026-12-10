@@ -86,7 +86,7 @@ fn read(path: &Path, fallback: &Path) -> io::Result<Vec<Bookmark>> {
         let (uri, title) = line
             .split_once(' ')
             .map_or((line, ""), |(uri, title)| (uri, title.trim()));
-        if !is_bookmark_uri(uri) {
+        if !is_safe_location_uri(uri) {
             continue;
         }
         let location = if uri.starts_with("file://") {
@@ -127,7 +127,7 @@ fn write(path: &Path, bookmarks: &[Bookmark]) -> io::Result<()> {
             Location::Local(path) => File::for_path(path).uri().to_string(),
             Location::Remote(uri) => uri.clone(),
         };
-        if !is_bookmark_uri(&uri) {
+        if !is_safe_location_uri(&uri) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Cannot save this URI as a bookmark. Use an escaped URI without an embedded password.",
@@ -141,7 +141,7 @@ fn write(path: &Path, bookmarks: &[Bookmark]) -> io::Result<()> {
     Ok(())
 }
 
-fn is_bookmark_uri(uri: &str) -> bool {
+pub(crate) fn is_safe_location_uri(uri: &str) -> bool {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return false;
     };
@@ -179,8 +179,10 @@ mod tests {
 
     #[test]
     fn rejects_passwords_and_unescaped_line_breaks() {
-        assert!(is_bookmark_uri("sftp://username@server/path"));
-        assert!(!is_bookmark_uri("sftp://username:password@server/path"));
-        assert!(!is_bookmark_uri("sftp://server/path\nfile:///tmp"));
+        assert!(is_safe_location_uri("sftp://username@server/path"));
+        assert!(!is_safe_location_uri(
+            "sftp://username:password@server/path"
+        ));
+        assert!(!is_safe_location_uri("sftp://server/path\nfile:///tmp"));
     }
 }

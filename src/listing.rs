@@ -14,13 +14,20 @@ use std::{
 use crate::{Browser, Entry, mount, remote};
 use gio::prelude::CancellableExt;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Location {
     Local(PathBuf),
     Remote(String),
 }
 
 impl Location {
+    pub fn argument(&self) -> &std::ffi::OsStr {
+        match self {
+            Self::Local(path) => path.as_os_str(),
+            Self::Remote(uri) => std::ffi::OsStr::new(uri),
+        }
+    }
+
     pub fn label(&self) -> String {
         let value = match self {
             Self::Local(path) => path.to_string_lossy(),
