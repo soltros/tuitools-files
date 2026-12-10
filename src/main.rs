@@ -204,6 +204,10 @@ struct Browser {
     places: Vec<(&'static str, PathBuf)>,
     bookmarks: Vec<bookmarks::Bookmark>,
     sidebar_offset: usize,
+    device_monitor: Option<devices::Monitor>,
+    devices: Vec<devices::Device>,
+    device_busy: bool,
+    releasing: Option<Location>,
     input: Option<Input>,
     status: Option<String>,
     children: Vec<Child>,
@@ -250,6 +254,10 @@ impl Browser {
             places,
             bookmarks,
             sidebar_offset: 0,
+            device_monitor: None,
+            devices: Vec::new(),
+            device_busy: false,
+            releasing: None,
             input: None,
             status,
             children: Vec::new(),
@@ -891,6 +899,10 @@ impl Browser {
     }
 
     fn paste(&mut self) -> io::Result<()> {
+        if self.device_busy {
+            self.status = Some("Wait for the device operation to finish".into());
+            return Ok(());
+        }
         if self.transfer.is_some() {
             return Ok(());
         }
@@ -907,6 +919,10 @@ impl Browser {
     }
 
     fn trash_selection(&mut self) -> io::Result<()> {
+        if self.device_busy {
+            self.status = Some("Wait for the device operation to finish".into());
+            return Ok(());
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             self.status = Some("Select at least one item first".into());
@@ -1003,9 +1019,154 @@ impl Browser {
     fn visit_place(&mut self, target: &view::PlaceTarget) -> io::Result<()> {
         match target {
             view::PlaceTarget::Trash => self.open_trash(),
+            view::PlaceTarget::Device(device) => match &device.location {
+                Some(Location::Local(path)) => self.navigate(path.clone()),
+                Some(Location::Remote(uri)) => {
+                    self.request_directory(Location::Remote(uri.clone()), listing::Action::Navigate)
+                }
+                None => self.device_request(devices::Request::Mount(device.key.clone())),
+            },
             view::PlaceTarget::Location(Location::Local(path)) => self.navigate(path.clone()),
             view::PlaceTarget::Location(Location::Remote(uri)) => {
                 self.request_directory(Location::Remote(uri.clone()), listing::Action::Navigate)
+            }
+        }
+    }
+
+    fn device_request(&mut self, request: devices::Request) -> io::Result<()> {
+        if self.device_busy || self.transfer.is_some() {
+            self.status = Some("Wait for the current operation to finish".into());
+            return Ok(());
+        }
+        let Some(monitor) = &self.device_monitor else {
+            return Err(io::Error::other("Device monitor is unavailable"));
+        };
+        let releasing = match &request {
+            devices::Request::Release(key) => self
+                .devices
+                .iter()
+                .find(|device| &device.key == key)
+                .and_then(|device| device.location.clone()),
+            devices::Request::Mount(_) => None,
+        };
+        monitor.request(request)?;
+        self.releasing = releasing;
+        self.device_busy = true;
+        self.status = Some("Working on device…".into());
+        Ok(())
+    }
+
+    fn release_current_device(&mut self) -> io::Result<()> {
+        let tab = &self.tabs[self.active];
+        if tab.trash {
+            return Ok(());
+        }
+        let location = tab.location();
+        if let Some(device) = self
+            .devices
+            .iter()
+            .filter_map(|device| {
+                let root = device.location.as_ref()?;
+                if !device.removable || !devices::contains(root, &location) {
+                    return None;
+                }
+                let depth = match root {
+                    Location::Local(path) => path.components().count(),
+                    Location::Remote(uri) => uri.len(),
+                };
+                Some((depth, device))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, device)| device)
+        {
+            self.device_request(devices::Request::Release(device.key.clone()))?;
+        } else {
+            self.status = Some("This folder is not on a removable mount".into());
+        }
+        Ok(())
+    }
+
+    fn poll_devices(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(update) = self
+            .device_monitor
+            .as_ref()
+            .and_then(|monitor| monitor.updates.try_recv().ok())
+        {
+            changed = true;
+            match update {
+                devices::Update::Finished(result) => {
+                    self.device_busy = false;
+                    if let Some(root) = self.releasing.take()
+                        && result.is_ok()
+                    {
+                        self.devices
+                            .retain(|device| device.location.as_ref() != Some(&root));
+                        self.leave_removed_mount(&root);
+                    }
+                    self.status = Some(
+                        match result {
+                            Ok(message) => message,
+                            Err(error) => format!("Device operation failed: {error}"),
+                        }
+                        .replace(char::is_control, "�"),
+                    );
+                }
+                devices::Update::List(devices) => {
+                    let previous = std::mem::replace(&mut self.devices, devices);
+                    for device in previous {
+                        if self.devices.iter().any(|present| present.key == device.key) {
+                            continue;
+                        }
+                        if let Some(root) = device.location {
+                            self.leave_removed_mount(&root);
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn leave_removed_mount(&mut self, root: &Location) {
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard
+                .paths
+                .retain(|path| !devices::contains(root, path));
+            if clipboard.paths.is_empty() {
+                self.clipboard = None;
+            }
+        }
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.trash {
+                continue;
+            }
+            if let Some(job) = &tab.listing
+                && devices::contains(root, &job.target)
+            {
+                tab.listing = None;
+                tab.mount_prompt = None;
+            }
+            if devices::contains(root, &tab.location()) {
+                if index == self.active {
+                    self.input = None;
+                    self.shell_focused = false;
+                    self.last_click = None;
+                }
+                let fallback = env::home_dir()
+                    .map(Location::Local)
+                    .filter(|home| !devices::contains(root, home))
+                    .unwrap_or_else(|| Location::Local("/".into()));
+                tab.search = None;
+                tab.back
+                    .retain(|location| !devices::contains(root, location));
+                tab.forward
+                    .retain(|location| !devices::contains(root, location));
+                Self::set_listing(tab, Vec::new(), None);
+                Self::set_location(tab, fallback.clone());
+                tab.listing =
+                    listing::Job::start(fallback, listing::Action::Refresh(None), tab.show_hidden)
+                        .ok();
             }
         }
     }
@@ -1172,6 +1333,7 @@ impl Browser {
             (KeyCode::Char('l'), KeyModifiers::CONTROL) => self.edit_location(),
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.bookmark_current(false)?,
             (KeyCode::Char('d'), KeyModifiers::ALT) => self.bookmark_current(true)?,
+            (KeyCode::Char('e'), KeyModifiers::ALT) => self.release_current_device()?,
 
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => self.edit_search(),
             (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
@@ -1309,7 +1471,14 @@ impl Browser {
             MouseEventKind::Down(MouseButton::Left) if areas.places.contains(point) => {
                 let row = usize::from(point.y - areas.places.y);
                 if let Some(Some(target)) = areas.place_targets.get(row) {
-                    self.visit_place(target)?;
+                    if let view::PlaceTarget::Device(device) = target
+                        && device.removable
+                        && point.x >= areas.places.right().saturating_sub(3)
+                    {
+                        self.device_request(devices::Request::Release(device.key.clone()))?;
+                    } else {
+                        self.visit_place(target)?;
+                    }
                 }
             }
             MouseEventKind::ScrollUp if areas.places.contains(point) => {
@@ -1380,6 +1549,7 @@ impl Browser {
 }
 
 mod bookmarks;
+mod devices;
 mod icon_font;
 mod listing;
 mod mount;
@@ -1397,6 +1567,7 @@ use transfer::{Clipboard, Mode, Transfer};
 use view::{Areas, TAB_WIDTH, draw, visible_tabs};
 
 fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
+    browser.device_monitor = devices::Monitor::start().ok();
     let mut font_request = icon_font::IconFont::load_async();
     let mut font = None;
     let mut areas = Areas::default();
@@ -1406,6 +1577,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         dirty |= browser.poll_transfer();
         dirty |= browser.poll_searches();
         dirty |= browser.poll_directories();
+        dirty |= browser.poll_devices();
         dirty |= browser.preview.poll();
         for tab in &mut browser.tabs {
             if let Some(shell) = &mut tab.shell {
@@ -1452,6 +1624,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
                 || !browser.children.is_empty()
                 || font_request.is_some()
                 || browser.preview.pending()
+                || browser.device_busy
                 || (browser.tabs[browser.active].shell_visible
                     && browser.tabs[browser.active]
                         .shell

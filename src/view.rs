@@ -547,6 +547,7 @@ fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
 }
 
 pub(crate) enum PlaceTarget {
+    Device(crate::devices::Device),
     Location(crate::listing::Location),
     Trash,
 }
@@ -636,6 +637,35 @@ fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: 
             && best.is_some_and(|(label, _)| *label == "File System"),
         PlaceTarget::Location(Location::Local("/".into())),
     ));
+    for device in &browser.devices {
+        let active = !tab.trash
+            && device
+                .location
+                .as_ref()
+                .is_some_and(|root| crate::devices::contains(root, &current));
+        if device.removable && areas.places.width >= 8 {
+            let name = format!(
+                "{} \u{f287} {}",
+                if active { '▸' } else { ' ' },
+                device.name.replace(char::is_control, "�")
+            );
+            let label = field(&name, usize::from(areas.places.width - 3));
+            let action = Span::styled(" \u{f052} ", Style::default().fg(ACCENT));
+            let item = ListItem::new(Line::from(vec![Span::raw(label), action])).style(if active {
+                Style::default().bg(SELECTED)
+            } else {
+                Style::default()
+            });
+            rows.push((item, Some(PlaceTarget::Device(device.clone()))));
+        } else {
+            rows.push(place(
+                &device.name,
+                "\u{f287}",
+                active,
+                PlaceTarget::Device(device.clone()),
+            ));
+        }
+    }
     rows.push(heading(" Network"));
     rows.push(place(
         "Browse Network",
