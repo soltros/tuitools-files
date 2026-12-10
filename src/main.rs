@@ -1766,6 +1766,7 @@ impl Browser {
 }
 
 mod bookmarks;
+mod desktop;
 mod devices;
 mod icon_font;
 mod kitty_graphics;
@@ -1893,16 +1894,49 @@ fn local_launch_path(argument: &OsStr) -> io::Result<PathBuf> {
     std::path::absolute(argument)
 }
 
+fn ghostty_command(executable: &Path) -> Command {
+    let mut command = Command::new("ghostty");
+    command
+        .args([
+            "--window-padding-x=0",
+            "--window-padding-y=0",
+            "--window-padding-balance=false",
+            "--window-padding-color=extend-always",
+            "--window-decoration=none",
+            "--gtk-single-instance=false",
+            "--class=io.github.soltros.TuitoolsFiles",
+            "-e",
+        ])
+        .arg(executable);
+
+    command
+}
+
 fn main() -> io::Result<()> {
     const USAGE: &str = "Usage: tuitools-files [--ghostty-window] [DIRECTORY]
-       tuitools-files [--ghostty-window] --select ITEM [ITEM ...]";
+       tuitools-files [--ghostty-window] --select ITEM [ITEM ...]
+       tuitools-files [--ghostty-window] --properties ITEM [ITEM ...]
+       tuitools-files --file-manager-service";
     let mut arguments = env::args_os().skip(1).peekable();
+    if arguments
+        .next_if(|argument| argument == "--file-manager-service")
+        .is_some()
+    {
+        if arguments.next().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+        }
+        return desktop::serve();
+    }
     let ghostty_window = arguments
         .next_if(|argument| argument == "--ghostty-window")
         .is_some();
-    let select = arguments
-        .next_if(|argument| argument == "--select")
+    let properties = arguments
+        .next_if(|argument| argument == "--properties")
         .is_some();
+    let select = properties
+        || arguments
+            .next_if(|argument| argument == "--select")
+            .is_some();
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
     let targets = arguments.collect::<Vec<_>>();
     if !select && targets.len() == 1 && (targets[0] == "--help" || targets[0] == "-h") {
@@ -1938,7 +1972,11 @@ fn main() -> io::Result<()> {
         let executable = env::current_exe()?;
         let mut launch_arguments = Vec::new();
         if select {
-            launch_arguments.push(OsString::from("--select"));
+            launch_arguments.push(OsString::from(if properties {
+                "--properties"
+            } else {
+                "--select"
+            }));
             launch_arguments.extend(
                 reveal
                     .iter()
@@ -1947,26 +1985,14 @@ fn main() -> io::Result<()> {
         } else {
             launch_arguments.push(directory.into_os_string());
         }
-        let error = Command::new("ghostty")
-            .args([
-                "--window-padding-x=0",
-                "--window-padding-y=0",
-                "--window-padding-balance=false",
-                "--window-padding-color=extend-always",
-                "--window-decoration=none",
-                "--gtk-single-instance=false",
-                "--class=io.github.soltros.TuitoolsFiles",
-                "-e",
-            ])
-            .arg(executable)
-            .args(launch_arguments)
-            .exec();
+        let error = ghostty_command(&executable).args(launch_arguments).exec();
         return Err(io::Error::new(
             error.kind(),
             format!("Could not launch Ghostty: {error}"),
         ));
     }
     let mut browser = Browser::start(directory, reveal)?;
+    browser.show_info = properties;
     let mut terminal = ratatui::try_init()?;
     let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)
         .and_then(|()| run(&mut terminal, &mut browser));

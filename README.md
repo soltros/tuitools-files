@@ -68,3 +68,35 @@ Pass a local directory or omit it to start in the current directory. Files open 
 The View menu contains the display and panel controls. The browser opens with one file pane in Icons view, with blue Nerd Font folder glyphs and filenames underneath. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view renders Nerd Font glyphs at pixel resolution in Ghostty and Kitty using the Kitty graphics protocol, and in Foot using Sixel when terminal dimensions are available. Other terminals use larger character-cell tiles drawn from the same font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
 
 The embedded shell starts in the current folder and stays running when hidden. Each tab has its own session and shell directory. Local transfers use GNU coreutils and skip destination name conflicts. Trash, Devices, and network browsing use GVfs on the desktop D-Bus session. Removable-drive discovery on Arch typically uses the UDisks2 volume monitor. Files imports GTK bookmarks on first use and saves changes in its own XDG configuration directory. Install the GVfs backend for the protocol you use. When a share needs mounting, Files asks GVfs to connect and displays username, domain, password, or server-choice prompts in the app. Passwords are masked and Files asks GVfs not to save them. Copy supports files and folders on accessible shares. Cut uses the backend’s move support. Some backends cannot move folders across filesystems. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
+
+## Desktop integration
+
+With Ghostty on your desktop session’s PATH, install Files and register it for
+local folder opens and FileManager1 requests. The example assumes Cargo's
+default installation directory.
+
+```sh
+cargo install --path . --locked
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+mkdir -p "$data_dir/applications" "$data_dir/dbus-1/services"
+cat > "$data_dir/applications/io.github.soltros.TuitoolsFiles.desktop" <<EOF_DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Tuitools Files
+Icon=system-file-manager
+Exec="$HOME/.cargo/bin/tuitools-files" --ghostty-window %u
+MimeType=inode/directory;
+Categories=System;FileManager;
+EOF_DESKTOP
+cat > "$data_dir/dbus-1/services/org.freedesktop.FileManager1.service" <<EOF_SERVICE
+[D-BUS Service]
+Name=org.freedesktop.FileManager1
+Exec="$HOME/.cargo/bin/tuitools-files" --file-manager-service
+EOF_SERVICE
+xdg-mime default io.github.soltros.TuitoolsFiles.desktop inode/directory
+```
+
+FileManager1 opens local folders, reveals local items grouped by parent, and
+opens the Info sidebar for local item properties. An existing file manager that
+owns the FileManager1 name continues to receive requests until it releases the
+name. The directory MIME default and D-Bus activation are configured separately.
