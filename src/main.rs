@@ -218,7 +218,12 @@ struct Browser {
 }
 
 impl Browser {
+    #[cfg(test)]
     fn new(directory: PathBuf) -> io::Result<Self> {
+        Self::start(directory, BTreeSet::new())
+    }
+
+    fn start(directory: PathBuf, reveal: BTreeSet<OsString>) -> io::Result<Self> {
         let mut places = Vec::new();
         if let Some(home) = env::home_dir() {
             places.push(("Home", home.clone()));
@@ -237,7 +242,20 @@ impl Browser {
             }
         }
         places.push(("File System", PathBuf::from("/")));
-        let tab = Self::directory_tab(directory, false)?;
+        let show_hidden = reveal
+            .iter()
+            .any(|name| name.as_encoded_bytes().starts_with(b"."));
+        let action = if reveal.is_empty() {
+            listing::Action::Refresh(None)
+        } else {
+            listing::Action::Reveal(reveal)
+        };
+        let mut tab = Tab::new(directory.clone(), Vec::new(), show_hidden);
+        tab.listing = Some(listing::Job::start(
+            Location::Local(directory),
+            action,
+            show_hidden,
+        )?);
         let (bookmarks, status) = match bookmarks::load() {
             Ok(bookmarks) => (bookmarks, None),
             Err(error) => (
@@ -268,16 +286,6 @@ impl Browser {
             children: Vec::new(),
             last_click: None,
         })
-    }
-
-    fn directory_tab(directory: PathBuf, show_hidden: bool) -> io::Result<Tab> {
-        let mut tab = Tab::new(directory.clone(), Vec::new(), show_hidden);
-        tab.listing = Some(listing::Job::start(
-            Location::Local(directory),
-            listing::Action::Refresh(None),
-            show_hidden,
-        )?);
-        Ok(tab)
     }
 
     fn duplicate_location(tab: &Tab) -> io::Result<Tab> {
@@ -544,6 +552,23 @@ impl Browser {
             };
             match &job.action {
                 listing::Action::Trash => Self::apply_refresh(tab, entries, true, None),
+                listing::Action::Reveal(names) => {
+                    Self::set_location(tab, directory);
+                    Self::set_listing(tab, entries, None);
+                    tab.selected = tab
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, entry)| names.contains(&entry.name).then_some(index))
+                        .collect();
+                    let first = tab.selected.first().copied();
+                    tab.cursor.select(first);
+                    tab.anchor = first;
+                    if index == self.active && tab.selected.len() < names.len() {
+                        self.status =
+                            Some("Some requested items were not found in this folder".into());
+                    }
+                }
                 listing::Action::Refresh(preferred) => {
                     Self::set_location(tab, directory);
                     Self::apply_refresh(tab, entries, job.show_hidden, preferred.as_ref());
@@ -1857,26 +1882,71 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
     }
 }
 
+fn local_launch_path(argument: &OsStr) -> io::Result<PathBuf> {
+    use gio::prelude::FileExt;
+
+    if let Some(uri) = argument.to_str().filter(|text| text.starts_with("file://")) {
+        return gio::File::for_uri(uri).path().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Expected a local file URI")
+        });
+    }
+    std::path::absolute(argument)
+}
+
 fn main() -> io::Result<()> {
-    const USAGE: &str = "Usage: tuitools-files [--ghostty-window] [DIRECTORY]";
+    const USAGE: &str = "Usage: tuitools-files [--ghostty-window] [DIRECTORY]
+       tuitools-files [--ghostty-window] --select ITEM [ITEM ...]";
     let mut arguments = env::args_os().skip(1).peekable();
     let ghostty_window = arguments
         .next_if(|argument| argument == "--ghostty-window")
         .is_some();
-    let directory = match arguments.next() {
-        Some(argument) if argument == "--help" || argument == "-h" => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        Some(argument) => PathBuf::from(argument),
-        None => env::current_dir()?,
-    };
-    if arguments.next().is_some() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+    let select = arguments
+        .next_if(|argument| argument == "--select")
+        .is_some();
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
+    let targets = arguments.collect::<Vec<_>>();
+    if !select && targets.len() == 1 && (targets[0] == "--help" || targets[0] == "-h") {
+        println!("{USAGE}");
+        return Ok(());
     }
+    let mut reveal = BTreeSet::new();
+    let directory = if select {
+        let mut parent = None;
+        for target in &targets {
+            let path = local_launch_path(target)?;
+            let folder = path.parent().ok_or_else(invalid)?;
+            let name = path.file_name().ok_or_else(invalid)?;
+            let folder = folder.canonicalize()?;
+            if parent.as_ref().is_some_and(|previous| previous != &folder) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Items to select must share a parent folder",
+                ));
+            }
+            parent = Some(folder);
+            reveal.insert(name.to_os_string());
+        }
+        parent.ok_or_else(invalid)?
+    } else {
+        match targets.as_slice() {
+            [] => env::current_dir()?,
+            [target] => local_launch_path(target)?,
+            _ => return Err(invalid()),
+        }
+    };
     if ghostty_window {
         let executable = env::current_exe()?;
-        let absolute_directory = std::path::absolute(directory)?;
+        let mut launch_arguments = Vec::new();
+        if select {
+            launch_arguments.push(OsString::from("--select"));
+            launch_arguments.extend(
+                reveal
+                    .iter()
+                    .map(|name| directory.join(name).into_os_string()),
+            );
+        } else {
+            launch_arguments.push(directory.into_os_string());
+        }
         let error = Command::new("ghostty")
             .args([
                 "--window-padding-x=0",
@@ -1889,14 +1959,14 @@ fn main() -> io::Result<()> {
                 "-e",
             ])
             .arg(executable)
-            .arg(absolute_directory)
+            .args(launch_arguments)
             .exec();
         return Err(io::Error::new(
             error.kind(),
             format!("Could not launch Ghostty: {error}"),
         ));
     }
-    let mut browser = Browser::new(directory)?;
+    let mut browser = Browser::start(directory, reveal)?;
     let mut terminal = ratatui::try_init()?;
     let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)
         .and_then(|()| run(&mut terminal, &mut browser));
@@ -1908,6 +1978,30 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_reveals_only_requested_items_including_dotfiles() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["aaa", ".hidden file", "wanted"] {
+            fs::write(directory.path().join(name), "").unwrap();
+        }
+        let uri = format!("file://{}/.hidden%20file", directory.path().display());
+        let hidden = local_launch_path(OsStr::new(&uri)).unwrap();
+        let mut browser = Browser::start(
+            directory.path().to_path_buf(),
+            BTreeSet::from([hidden.file_name().unwrap().into(), "wanted".into()]),
+        )
+        .unwrap();
+        wait_for_listing(&mut browser);
+        let tab = &browser.tabs[0];
+        let selected: Vec<_> = tab
+            .selected
+            .iter()
+            .map(|&index| tab.entries[index].name.as_os_str())
+            .collect();
+        assert_eq!(selected, [OsStr::new(".hidden file"), OsStr::new("wanted")]);
+        assert_eq!(tab.cursor.selected(), tab.selected.first().copied());
+    }
 
     #[test]
     fn range_selection_keeps_its_anchor_when_reversed() {

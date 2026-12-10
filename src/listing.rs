@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeSet,
+    ffi::OsString,
     io,
     path::PathBuf,
     sync::{
@@ -34,7 +36,8 @@ pub(crate) enum Action {
     Forward,
     LeaveSearch,
     Trash,
-    Refresh(Option<std::ffi::OsString>),
+    Refresh(Option<OsString>),
+    Reveal(BTreeSet<OsString>),
 }
 
 pub(crate) struct Job {

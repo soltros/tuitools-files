@@ -14,7 +14,7 @@ For a dedicated Ghostty window with no terminal padding or decorations:
 cargo run -- --ghostty-window ~/Downloads
 ```
 
-Pass a local directory or omit it to start in the current directory. Files open in their desktop-associated applications through `xdg-open`.
+Pass a local directory or omit it to start in the current directory. Files open in their desktop-associated applications through `xdg-open`. Use `--select ITEM [ITEM ...]` in place of the directory to open the parent folder and select specific items. The items must share a parent. Local paths and `file://` URIs are accepted.
 
 | Input | Action |
 | --- | --- |
