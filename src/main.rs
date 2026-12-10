@@ -13,9 +13,9 @@ use std::{
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
 };
@@ -81,14 +81,13 @@ struct Tab {
 
 impl Tab {
     fn new(directory: PathBuf, entries: Vec<Entry>, show_hidden: bool) -> Self {
-        let selected = (!entries.is_empty()).then_some(0);
         Self {
             directory,
             listed_bytes: Self::listed_bytes(&entries),
             entries,
-            cursor: ListState::default().with_selected(selected),
-            selected: selected.into_iter().collect(),
-            anchor: selected,
+            cursor: ListState::default(),
+            selected: BTreeSet::new(),
+            anchor: None,
             icons: true,
             tile_columns: 1,
             tile_offset: 0,
@@ -131,16 +130,27 @@ impl Tab {
         }
     }
 
+    fn clear_selection(&mut self) {
+        let offset = self.cursor.offset();
+        self.cursor.select(None);
+        *self.cursor.offset_mut() = offset;
+        self.selected.clear();
+        self.anchor = None;
+    }
+
     fn move_cursor(&mut self, delta: isize, modifiers: KeyModifiers) {
-        if let Some(index) = self.cursor.selected() {
-            let next = index
+        if self.entries.is_empty() {
+            return;
+        }
+        let next = self.cursor.selected().map_or(0, |index| {
+            index
                 .saturating_add_signed(delta)
-                .min(self.entries.len() - 1);
-            if modifiers == KeyModifiers::CONTROL {
-                self.cursor.select(Some(next));
-            } else {
-                self.select(next, modifiers);
-            }
+                .min(self.entries.len() - 1)
+        });
+        if modifiers == KeyModifiers::CONTROL {
+            self.cursor.select(Some(next));
+        } else {
+            self.select(next, modifiers);
         }
     }
 
@@ -182,7 +192,9 @@ struct Split {
 
 enum InputAction {
     Location,
+    ConnectServer,
     NewFolder,
+    NewFile,
     Search,
     SelectPattern,
     Rename(OsString),
@@ -197,7 +209,9 @@ impl Input {
     fn label(&self) -> &'static str {
         match self.action {
             InputAction::Location => "Location",
+            InputAction::ConnectServer => "Server address (smb://, sftp://, davs://, ftp://…)",
             InputAction::NewFolder => "New folder",
+            InputAction::NewFile => "New file",
             InputAction::Search => "Search filenames",
             InputAction::SelectPattern => "Select by pattern (* or ?)",
             InputAction::Rename(_) => "Rename",
@@ -438,9 +452,8 @@ impl Browser {
     }
 
     fn set_listing(tab: &mut Tab, entries: Vec<Entry>, preferred: Option<&OsString>) {
-        let cursor = preferred
-            .and_then(|name| entries.iter().position(|entry| &entry.name == name))
-            .or_else(|| (!entries.is_empty()).then_some(0));
+        let cursor =
+            preferred.and_then(|name| entries.iter().position(|entry| &entry.name == name));
         tab.listed_bytes = Tab::listed_bytes(&entries);
         tab.entries = entries;
         tab.cursor = ListState::default().with_selected(cursor);
@@ -494,17 +507,13 @@ impl Browser {
             .map(|(index, entry)| (entry.identity(), index))
             .collect();
         let remap = |index: usize| lookup.get(tab.entries[index].identity()).copied();
+        let selected: BTreeSet<_> = tab.selected.iter().copied().filter_map(remap).collect();
         let cursor = tab
             .cursor
             .selected()
             .and_then(remap)
-            .or_else(|| (!entries.is_empty()).then_some(0));
+            .or_else(|| selected.first().copied());
         let anchor = tab.anchor.and_then(remap).or(cursor);
-        let selected = if tab.entries.is_empty() {
-            cursor.into_iter().collect()
-        } else {
-            tab.selected.iter().copied().filter_map(remap).collect()
-        };
         tab.listed_bytes = Tab::listed_bytes(&entries);
         tab.entries = entries;
         tab.cursor.select(cursor);
@@ -754,6 +763,9 @@ impl Browser {
     }
 
     fn open(&mut self) -> io::Result<()> {
+        if self.tabs[self.active].selected.is_empty() {
+            return Ok(());
+        }
         if self.tabs[self.active].trash {
             self.status = Some("Press R to restore the selection to its original location".into());
             return Ok(());
@@ -900,6 +912,19 @@ impl Browser {
 
     fn apply_input(&mut self, input: &Input) -> io::Result<()> {
         let tab = &self.tabs[self.active];
+        if matches!(input.action, InputAction::ConnectServer) {
+            let uri = input.text.trim();
+            if bookmarks::is_safe_location_uri(uri)
+                && let Location::Remote(uri) = launch_location(OsStr::new(uri))?
+                && !matches!(uri.as_str(), "trash:///" | "network:///")
+            {
+                return self.request_directory(Location::Remote(uri), listing::Action::Navigate);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a server URL such as smb://server/share without a password",
+            ));
+        }
         if matches!(input.action, InputAction::Location) {
             if input.text == "trash:///" {
                 return self.open_trash();
@@ -951,10 +976,20 @@ impl Browser {
             ));
         }
         match &input.action {
-            InputAction::Location | InputAction::Search | InputAction::SelectPattern => {
+            InputAction::Location
+            | InputAction::ConnectServer
+            | InputAction::Search
+            | InputAction::SelectPattern => {
                 unreachable!()
             }
             InputAction::NewFolder => fs::create_dir(tab.directory.join(name))?,
+            InputAction::NewFile => {
+                if let Some(uri) = &tab.remote_uri {
+                    self.transfer = Some(Transfer::create_file(uri, name)?);
+                    return Ok(());
+                }
+                fs::File::create_new(tab.directory.join(name))?;
+            }
             InputAction::Rename(original) => {
                 let source = tab.directory.join(original);
                 let path = source.with_file_name(name);
@@ -1295,7 +1330,14 @@ impl Browser {
         }
         let row = usize::from(point.y - rows.y);
         let index = if tab.icons {
-            let column = usize::from(point.x - rows.x) / view::tile_width(rows);
+            let x = usize::from(point.x - rows.x);
+            let tile_width = view::tile_width(rows);
+            if (tile_width > 1 && x % tile_width == tile_width - 1)
+                || row % view::TILE_HEIGHT == view::TILE_HEIGHT - 1
+            {
+                return None;
+            }
+            let column = x / tile_width;
             let row = row / view::TILE_HEIGHT;
             if column >= tab.tile_columns || row >= view::tile_rows(rows) {
                 return None;
@@ -1399,6 +1441,21 @@ impl Browser {
             menu::Command::Shortcuts => self.menu = Some(menu::Open::new(menu::Menu::Shortcuts)),
             menu::Command::ShowInfo => self.show_info = true,
             menu::Command::OpenWith => self.choose_application()?,
+            menu::Command::ConnectServer => {
+                self.start_input(InputAction::ConnectServer, String::new())
+            }
+            menu::Command::NewFile => {
+                let tab = &self.tabs[self.active];
+                if !tab.trash
+                    && tab.listing.is_none()
+                    && tab.search.is_none()
+                    && self.transfer.is_none()
+                {
+                    self.start_input(InputAction::NewFile, String::new());
+                } else {
+                    self.status = Some("Open a folder to create a file".into());
+                }
+            }
             menu::Command::Text => {}
         }
         Ok(false)
@@ -1464,7 +1521,8 @@ impl Browser {
                 KeyCode::Down => picker.move_selection(1),
                 KeyCode::PageUp => picker.move_selection(-8),
                 KeyCode::PageDown => picker.move_selection(8),
-                KeyCode::Enter => picker.choose(picker.selection)?,
+                KeyCode::Enter => picker.choose(open_with::Action::Open)?,
+                KeyCode::Char('d' | 'D') => picker.choose(open_with::Action::SetDefault)?,
                 _ => {}
             }
             return Ok(false);
@@ -1635,6 +1693,10 @@ impl Browser {
             (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
                 let tab = &mut self.tabs[self.active];
                 tab.selected = (0..tab.entries.len()).collect();
+                if tab.cursor.selected().is_none() && !tab.selected.is_empty() {
+                    tab.cursor.select(Some(0));
+                    tab.anchor = Some(0);
+                }
             }
             (KeyCode::Char(' '), KeyModifiers::CONTROL) => {
                 let tab = &mut self.tabs[self.active];
@@ -1683,6 +1745,12 @@ impl Browser {
             return Ok(false);
         }
 
+        let previous_tab = self.active;
+        let previous_click = if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.last_click.take()
+        } else {
+            None
+        };
         let point = Position::new(mouse.column, mouse.row);
         if self.confirm_empty_trash {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -1698,7 +1766,15 @@ impl Browser {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) if areas.app_items.contains(point) => {
                     let index = areas.app_first + usize::from(point.y - areas.app_items.y);
-                    picker.choose(index)?;
+                    if !picker.launching && index < picker.names.len() {
+                        picker.selection = index;
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) if areas.app_open.contains(point) => {
+                    picker.choose(open_with::Action::Open)?;
+                }
+                MouseEventKind::Down(MouseButton::Left) if areas.app_default.contains(point) => {
+                    picker.choose(open_with::Action::SetDefault)?;
                 }
                 MouseEventKind::Down(MouseButton::Left) if !areas.app_dialog.contains(point) => {
                     self.open_with = None;
@@ -1790,6 +1866,9 @@ impl Browser {
             {
                 self.edit_search()
             }
+            MouseEventKind::Down(MouseButton::Left) if areas.connect_server.contains(point) => {
+                self.start_input(InputAction::ConnectServer, String::new());
+            }
             MouseEventKind::Down(MouseButton::Left) if areas.location.contains(point) => {
                 match areas
                     .navigation
@@ -1837,21 +1916,26 @@ impl Browser {
                 let index = Self::item_at(&self.tabs[self.active], files, point);
                 self.open_context(index, Some(point));
             }
-            MouseEventKind::Down(MouseButton::Left) if self.tabs[self.active].listing.is_none() => {
+            MouseEventKind::Down(MouseButton::Left)
+                if pane.is_some() && self.tabs[self.active].listing.is_none() =>
+            {
                 if let Some(index) = Self::item_at(&self.tabs[self.active], files, point) {
                     self.tabs[self.active].select(index, mouse.modifiers);
-                    let double_click = self.last_click.take().is_some_and(|(previous, time)| {
-                        mouse.modifiers.is_empty()
+                    let double_click = previous_click.is_some_and(|(previous, time)| {
+                        previous_tab == self.active
+                            && mouse.modifiers.is_empty()
                             && previous == index
                             && time.elapsed() <= Duration::from_millis(450)
                     });
                     if mouse.modifiers.is_empty() && !self.tabs[self.active].trash {
-                        if double_click || !self.tabs[self.active].entries[index].directory {
+                        if double_click {
                             self.open()?;
                         } else {
                             self.last_click = Some((index, Instant::now()));
                         }
                     }
+                } else if mouse.modifiers.is_empty() {
+                    self.tabs[self.active].clear_selection();
                 }
             }
             MouseEventKind::ScrollDown if areas.tabs.contains(point) => {
@@ -1908,10 +1992,20 @@ use view::{Areas, TAB_WIDTH, draw, visible_tabs};
 fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
     browser.device_monitor = devices::Monitor::start().ok();
     let mut font_request = icon_font::IconFont::load_async();
-    let mut font = None;
+    let mut font: Option<icon_font::IconFont> = None;
     let mut areas = Areas::default();
     let mut dirty = true;
+    let mut geometry = None;
     loop {
+        if let Ok(window) = crossterm::terminal::window_size() {
+            let size = (window.columns, window.rows, window.width, window.height);
+            if geometry.replace(size) != Some(size) {
+                if let Some(font) = &mut font {
+                    font.invalidate();
+                }
+                dirty = true;
+            }
+        }
         dirty |= browser.poll_launches();
         dirty |= browser.poll_transfer();
         dirty |= browser.poll_searches();
@@ -1989,7 +2083,12 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
                 browser.mouse(mouse, &areas)
             }
             Event::Paste(text) => browser.paste_text(&text).map(|()| false),
-            Event::Resize(_, _) => Ok(false),
+            Event::Resize(_, _) | Event::FocusGained => {
+                if let Some(font) = &mut font {
+                    font.invalidate();
+                }
+                Ok(false)
+            }
             _ => continue,
         };
         dirty = true;
@@ -2147,9 +2246,19 @@ fn main() -> io::Result<()> {
     let mut browser = Browser::start(directory, reveal, show_hidden)?;
     browser.show_info = properties;
     let mut terminal = ratatui::try_init()?;
-    let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)
-        .and_then(|()| run(&mut terminal, &mut browser));
-    let mouse_cleanup = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    let result = execute!(
+        stdout(),
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )
+    .and_then(|()| run(&mut terminal, &mut browser));
+    let mouse_cleanup = execute!(
+        stdout(),
+        DisableFocusChange,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
     let terminal_cleanup = ratatui::try_restore();
     result.and(mouse_cleanup).and(terminal_cleanup)
 }
@@ -2157,6 +2266,34 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_empty_file_selects_the_result_and_does_not_replace_existing_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("existing");
+        fs::write(&existing, "keep").unwrap();
+        let mut browser = Browser::new(directory.path().to_path_buf()).unwrap();
+        wait_for_listing(&mut browser);
+        assert!(!browser.menu_command(menu::Command::NewFile).unwrap());
+        browser.input.as_mut().unwrap().text = "existing".into();
+        assert_eq!(
+            browser.submit_input().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(existing).unwrap(), "keep");
+
+        browser.input.as_mut().unwrap().text = "new file".into();
+        browser.submit_input().unwrap();
+        wait_for_listing(&mut browser);
+        let tab = &browser.tabs[0];
+        assert_eq!(tab.entries[tab.cursor.selected().unwrap()].name, "new file");
+        assert_eq!(
+            fs::metadata(directory.path().join("new file"))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
 
     #[test]
     fn select_pattern_replaces_the_selection_via_keyboard() {
@@ -2226,6 +2363,7 @@ mod tests {
     #[test]
     fn cursor_and_discontiguous_selection_can_move_independently() {
         let mut tab = test_tab();
+        tab.select(0, KeyModifiers::NONE);
         tab.move_cursor(3, KeyModifiers::CONTROL);
         assert_eq!(tab.cursor.selected(), Some(3));
         assert_eq!(tab.selected, BTreeSet::from([0]));

@@ -13,12 +13,18 @@ pub(crate) enum Update {
     Finished(io::Result<String>),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Action {
+    Open,
+    SetDefault,
+}
+
 pub(crate) struct Picker {
     pub title: String,
     pub names: Vec<String>,
     pub selection: usize,
     pub launching: bool,
-    choice: Sender<usize>,
+    choice: Sender<(usize, Action)>,
     updates: Receiver<Update>,
 }
 
@@ -60,10 +66,11 @@ impl Picker {
             .min(self.names.len().saturating_sub(1));
     }
 
-    pub(crate) fn choose(&mut self, index: usize) -> io::Result<()> {
-        if !self.launching && index < self.names.len() {
-            self.choice.send(index).map_err(io::Error::other)?;
-            self.selection = index;
+    pub(crate) fn choose(&mut self, action: Action) -> io::Result<()> {
+        if !self.launching && self.selection < self.names.len() {
+            self.choice
+                .send((self.selection, action))
+                .map_err(io::Error::other)?;
             self.launching = true;
         }
         Ok(())
@@ -73,7 +80,7 @@ impl Picker {
 fn choose(
     location: &Location,
     updates: &Sender<Update>,
-    selection: Receiver<usize>,
+    selection: Receiver<(usize, Action)>,
 ) -> Option<io::Result<String>> {
     let file = match location {
         Location::Local(path) => File::for_path(path),
@@ -110,6 +117,13 @@ fn choose(
             apps.push(app);
         }
     }
+    let mut others = AppInfo::all();
+    others.sort_by_cached_key(|app| app.display_name().to_lowercase());
+    for app in others {
+        if app.should_show() && supported(&app) && !apps.iter().any(|other| other.equal(&app)) {
+            apps.push(app);
+        }
+    }
     if apps.is_empty() {
         return Some(Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -128,11 +142,19 @@ fn choose(
         })
         .collect();
     updates.send(Update::Apps(names)).ok()?;
-    let index = selection.recv().ok()?;
+    let (index, action) = selection.recv().ok()?;
     let app = apps.get(index)?;
+    let message = match action {
+        Action::Open => app
+            .launch(&[file], AppLaunchContext::NONE)
+            .map(|()| format!("Opened with {}", app.display_name())),
+        Action::SetDefault => app
+            .set_as_default_for_type(&mime)
+            .map(|()| format!("Default for {mime}: {}", app.display_name())),
+    };
     Some(
-        app.launch(&[file], AppLaunchContext::NONE)
-            .map(|()| format!("Opened with {}", app.display_name()).replace(char::is_control, "�"))
+        message
+            .map(|text| text.replace(char::is_control, "�"))
             .map_err(io::Error::other),
     )
 }

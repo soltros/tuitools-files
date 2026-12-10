@@ -19,9 +19,10 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Input | Action |
 | --- | --- |
 | Up, Down, Home, End | Move the selection |
-| Click a file | Open it in its desktop-associated application |
-| File → Open With, or right-click a file → Open With | Choose a registered desktop app for the focused file |
-| Click or double-click a folder | Select or open the folder |
+| File → Open With, or right-click a file → Open With | Choose a desktop app for the focused file. Click Open or press Enter to open it. Click Set Default or press D to save the desktop-wide default for that file type |
+| Click a file or folder | Select the item |
+| Click blank space in the file pane | Clear the selection |
+| Double-click a file or folder | Open it |
 | Alt+1 or View → Icons | Show the Nerd Font icon grid |
 | Alt+2 or View → Details | Show the file list and columns |
 | Ctrl+F or click Search | Search the current folder and its subfolders by filename, with results appearing as they are found |
@@ -32,10 +33,12 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | F9 or View → Toggle Info | Toggle the Info sidebar |
 | F2 | Rename the selected item |
 | F7 or Ctrl+Shift+N | Create a folder |
+| File → New empty file, or right-click empty space in a folder | Create an empty file |
 | Delete | Move the selection to the desktop Trash using `gio` |
 | Click a device under Devices | Open a mounted volume or mount an available one |
 | Click the eject icon or press Alt+E in the mounted folder | Eject or unmount the device |
 | Click Browse Network or enter a GVfs URI | Open available network locations and shares |
+| Go → Connect to Server, or Connect to Server in Browse Network | Enter a server URL, such as smb://server/share |
 | Click Trash or enter `trash:///` | Browse the desktop Trash in a tab |
 | R or click Restore in Trash | Restore the selection to its original location |
 | E or click Empty Trash in Trash | Permanently delete all trashed items after confirmation |

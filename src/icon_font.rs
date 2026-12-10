@@ -73,6 +73,12 @@ impl IconFont {
         })
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        if let Some(kitty) = &mut self.kitty {
+            kitty.invalidate();
+        }
+    }
+
     pub(crate) fn begin_frame(&mut self) -> std::io::Result<()> {
         if let Some(kitty) = &mut self.kitty {
             let size = kitty_graphics::pixel_size(ROWS);

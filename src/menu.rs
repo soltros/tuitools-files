@@ -28,11 +28,13 @@ pub(crate) enum Command {
     Key(KeyCode, KeyModifiers),
     Home,
     Network,
+    ConnectServer,
     Trash,
     Shortcuts,
     Text,
     ShowInfo,
     OpenWith,
+    NewFile,
 }
 
 pub(crate) struct Item {
@@ -81,6 +83,7 @@ const FILE_ITEMS: &[Item] = &[
     key("Open", "Enter", Enter, NONE),
     key("New tab", "Ctrl+T", Char('t'), CTRL),
     key("New folder", "F7", F(7), NONE),
+    item("New empty file…", "", Command::NewFile),
     item("Open With…", "", Command::OpenWith),
     key("Close tab", "Ctrl+W", Char('w'), CTRL),
     key("Quit", "Q", Char('q'), NONE),
@@ -116,6 +119,7 @@ const GO_ITEMS: &[Item] = &[
     key("Search files", "Ctrl+F", Char('f'), CTRL),
     item("Trash", "", Command::Trash),
     item("Browse Network", "", Command::Network),
+    item("Connect to Server…", "", Command::ConnectServer),
 ];
 
 const BOOKMARKS_ITEMS: &[Item] = &[
@@ -159,12 +163,14 @@ const TRASHED_ITEM: &[Item] = &[
 
 const LOCAL_FOLDER: &[Item] = &[
     key("New folder", "F7", F(7), NONE),
+    item("New empty file…", "", Command::NewFile),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
     key("Search files", "Ctrl+F", Char('f'), CTRL),
     key("Refresh", "F5", F(5), NONE),
 ];
 
 const REMOTE_FOLDER: &[Item] = &[
+    item("New empty file…", "", Command::NewFile),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
     key("Refresh", "F5", F(5), NONE),
 ];

@@ -60,9 +60,12 @@ pub(crate) struct Areas {
     pub menu_first: usize,
     pub app_dialog: Rect,
     pub app_items: Rect,
+    pub app_open: Rect,
+    pub app_default: Rect,
     pub app_first: usize,
     pub navigation: [Rect; 3],
     pub search_button: Rect,
+    pub connect_server: Rect,
     pub restore_button: Rect,
     pub empty_trash_button: Rect,
     pub empty_trash_confirm: Rect,
@@ -221,10 +224,19 @@ fn draw_tiles(
     let columns = tile_columns(rows);
     tab.tile_columns = columns;
     let visible_rows = tile_rows(rows);
-    let active_row = tab.cursor.selected().unwrap_or(0) / columns;
-    tab.tile_offset = tab
-        .tile_offset
-        .clamp(active_row.saturating_sub(visible_rows - 1), active_row);
+    if let Some(cursor) = tab.cursor.selected() {
+        let active_row = cursor / columns;
+        tab.tile_offset = tab
+            .tile_offset
+            .clamp(active_row.saturating_sub(visible_rows - 1), active_row);
+    } else {
+        tab.tile_offset = tab.tile_offset.min(
+            tab.entries
+                .len()
+                .div_ceil(columns)
+                .saturating_sub(visible_rows),
+        );
+    }
     let cell_width = tile_width(rows);
     let start = tab.tile_offset * columns;
     for (slot, entry) in tab
@@ -247,7 +259,7 @@ fn draw_tiles(
             rows.bottom().saturating_sub(y).min(TILE_HEIGHT as u16 - 1),
         );
         let (glyph, color) = icon(entry);
-        let focused = tab.cursor.selected() == Some(index) && active;
+        let focused = !tab.selected.is_empty() && tab.cursor.selected() == Some(index) && active;
         let selected = tab.selected.contains(&index);
         let background = if selected || focused {
             SELECTED
@@ -400,12 +412,15 @@ fn draw_pane(
                     .metadata
                     .as_ref()
                     .map_or_else(|| "—".into(), permissions);
-                let style = if cursor == Some(index) && active {
+                let focused = !tab.selected.is_empty() && cursor == Some(index);
+                let style = if focused && active {
                     Style::default()
                         .bg(ACCENT)
                         .fg(Color::Black)
                         .add_modifier(Modifier::BOLD)
-                } else if cursor == Some(index) {
+                } else if tab.selected.contains(&index) {
+                    Style::default().fg(color).bg(SELECTED)
+                } else if focused {
                     Style::default()
                         .fg(color)
                         .add_modifier(Modifier::UNDERLINED)
@@ -947,6 +962,13 @@ fn draw_divider(frame: &mut Frame, area: Rect) {
     );
 }
 
+fn center_address(available: Rect, toolbar: Rect, width: u16) -> Rect {
+    let width = width.min(available.width);
+    let centered = toolbar.x + (toolbar.width - width) / 2;
+    let x = centered.clamp(available.x, available.right() - width);
+    Rect::new(x, available.y, width, available.height)
+}
+
 fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
     let mut address = rail_area(area);
     if let Some(input) = &browser.input {
@@ -955,6 +977,8 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
             input.label(),
             input.text.replace(char::is_control, "�")
         );
+        let width = u16::try_from(text.width().saturating_add(6)).unwrap_or(u16::MAX);
+        address = center_address(address, area, width.clamp(32, 80));
         areas.address = address;
         draw_pill(frame, address, &text, "", true);
         return;
@@ -972,11 +996,18 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
             inner,
         );
     }
-    let utility = if tab.trash && address.width >= 20 {
+    let network = tab.remote_uri.as_deref() == Some("network:///");
+    let utility = if network && address.width >= 12 {
+        Some(if address.width >= 36 {
+            (23, "󰒍 Connect to Server…")
+        } else {
+            (5, "󰒍")
+        })
+    } else if tab.trash && address.width >= 20 {
         Some((14, "\u{f0e2} Restore"))
     } else if !tab.trash && tab.remote_uri.is_none() && address.width >= 12 {
         Some(if address.width >= 52 {
-            ((address.width / 4).clamp(14, 28), " Search…")
+            (" Search…".width() as u16 + 4, " Search…")
         } else {
             (5, "")
         })
@@ -988,22 +1019,16 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         address.width -= 1;
         let button = pill_surface(frame, utility, CHIP, TOOLBAR);
         if tab.trash {
-            areas.restore_button = button;
+            areas.restore_button = utility;
+        } else if network {
+            areas.connect_server = utility;
         } else {
-            areas.search_button = button;
+            areas.search_button = utility;
         }
         frame.render_widget(
-            Paragraph::new(if width > 6 {
-                format!(" {glyph}")
-            } else {
-                glyph.to_owned()
-            })
-            .style(Style::default().fg(MUTED).bg(CHIP))
-            .alignment(if width > 6 {
-                ratatui::layout::Alignment::Left
-            } else {
-                ratatui::layout::Alignment::Center
-            }),
+            Paragraph::new(glyph)
+                .style(Style::default().fg(MUTED).bg(CHIP))
+                .centered(),
             button,
         );
     }
@@ -1056,9 +1081,11 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
                     + (segments.len() - 1) * 3
             },
         );
-        address.width = address
-            .width
-            .min(u16::try_from(label_width + 7).unwrap_or(u16::MAX));
+        address = center_address(
+            address,
+            area,
+            u16::try_from(label_width + 7).unwrap_or(u16::MAX),
+        );
     }
     areas.address = address;
     if let Some(segments) = segments {
@@ -1562,15 +1589,29 @@ fn draw_open_with(
     );
     areas.app_dialog = dialog;
     areas.app_items = items;
-    frame.render_widget(
-        Paragraph::new(if picker.launching {
-            "Opening…"
-        } else {
-            "↑ ↓ Choose  ·  Click or Enter Open  ·  Esc Cancel"
-        })
-        .style(Style::default().fg(MUTED)),
-        help,
-    );
+    if picker.launching {
+        frame.render_widget(
+            Paragraph::new("Working…").style(Style::default().fg(MUTED)),
+            help,
+        );
+    } else if !picker.names.is_empty() {
+        let [open, default] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(help);
+        areas.app_open = open;
+        areas.app_default = default;
+        frame.render_widget(
+            Paragraph::new("Open (Enter)")
+                .centered()
+                .style(Style::default().bg(CHIP)),
+            open,
+        );
+        frame.render_widget(
+            Paragraph::new("Set Default (D)")
+                .centered()
+                .style(Style::default().fg(ACCENT).bg(ADDRESS)),
+            default,
+        );
+    }
     if picker.names.is_empty() {
         frame.render_widget(Paragraph::new("Finding desktop applications…"), items);
         return;
@@ -1696,8 +1737,8 @@ mod tests {
         let tiles = areas.panes[0].unwrap().rows;
         assert!(browser.tabs[0].icons);
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(tiles.x, tiles.y)].symbol(), "╭");
-        assert_eq!(buffer[(tiles.x, tiles.y)].fg, SELECTION_EDGE);
+        assert_eq!(buffer[(tiles.x, tiles.y)].bg, BACKGROUND);
+        assert!(browser.tabs[0].selected.is_empty());
         assert!(areas.panes[1].is_none());
 
         browser.tabs[0].icons = false;
@@ -1756,6 +1797,7 @@ mod tests {
         fs::write(directory.path().join("two.txt"), "").unwrap();
         let mut browser = Browser::new(directory.path().to_path_buf()).unwrap();
         crate::tests::wait_for_listing(&mut browser);
+        browser.tabs[0].select(0, KeyModifiers::NONE);
         browser.tabs[0].select(1, KeyModifiers::SHIFT);
         let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
         let mut areas = Areas::default();
@@ -1800,6 +1842,59 @@ mod tests {
         assert!(browser.menu.is_none());
         assert_eq!(browser.clipboard.as_ref().unwrap().paths.len(), 2);
     }
+    #[test]
+    fn mouse_selects_on_first_click_and_opens_a_folder_on_double_click() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(root.path().join("file.txt"), "").unwrap();
+        let mut browser = Browser::new(root.path().to_owned()).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut areas = Areas::default();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        let rows = areas.panes[0].unwrap().rows;
+        let click = |column| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: rows.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        browser
+            .mouse(click(rows.x + tile_width(rows) as u16 + 1), &areas)
+            .unwrap();
+        assert!(browser.children.is_empty());
+        assert_eq!(browser.tabs[0].cursor.selected(), Some(1));
+
+        browser.mouse(click(rows.x + 1), &areas).unwrap();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(rows.x, rows.y)].fg,
+            SELECTION_EDGE
+        );
+        let mut blank = click(rows.x + 1);
+        blank.row = rows.y + TILE_HEIGHT as u16 - 1;
+        browser.mouse(blank, &areas).unwrap();
+        assert!(browser.tabs[0].selected.is_empty());
+        assert!(browser.tabs[0].cursor.selected().is_none());
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(rows.x, rows.y)].bg, BACKGROUND);
+
+        browser.mouse(click(rows.x + 1), &areas).unwrap();
+        assert!(browser.tabs[0].listing.is_none());
+        browser.mouse(click(rows.x + 1), &areas).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        assert_eq!(browser.tabs[0].directory, child.canonicalize().unwrap());
+    }
+
     #[test]
     fn empty_trash_button_requires_confirmation_and_allows_cancelling() {
         use crossterm::event::{
@@ -1914,7 +2009,9 @@ mod tests {
         {
             assert_eq!(cell[(button.x + 1, button.y)].symbol(), glyph);
         }
-        assert!(areas.search_button.width >= 14);
+        assert_eq!(areas.search_button.width, " Search…".width() as u16 + 4);
+        let address_center = areas.address.x * 2 + areas.address.width;
+        assert!(address_center.abs_diff(78) <= 1);
         let search: String = (areas.search_button.x..areas.search_button.right())
             .map(|x| cell[(x, areas.search_button.y)].symbol())
             .collect();
