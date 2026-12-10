@@ -29,6 +29,7 @@ pub(crate) enum Mode {
     EmptyTrash,
     CreateFile,
     CreateFolder,
+    Rename,
 }
 
 impl Mode {
@@ -41,6 +42,7 @@ impl Mode {
             Self::EmptyTrash => "Empty Trash",
             Self::CreateFile => "Create file",
             Self::CreateFolder => "Create folder",
+            Self::Rename => "Rename",
         }
     }
 }
@@ -51,7 +53,7 @@ pub(crate) struct Clipboard {
 }
 
 enum Update {
-    Item(Location, io::Result<()>),
+    Item(Location, io::Result<Option<Location>>),
     Finished,
 }
 
@@ -136,10 +138,33 @@ impl Transfer {
         )
     }
 
+    pub(crate) fn rename_remote(uri: String, name: String) -> io::Result<Self> {
+        use gio::prelude::*;
+
+        Self::start_with_destination(
+            Mode::Rename,
+            vec![Location::Remote(uri.clone())],
+            move |_| {
+                gio::File::for_uri(&uri)
+                    .set_display_name(&name, gio::Cancellable::NONE)
+                    .map(|file| Some(Location::Remote(file.uri().to_string())))
+                    .map_err(io::Error::other)
+            },
+        )
+    }
+
     fn start(
         mode: Mode,
         paths: Vec<Location>,
         operation: impl Fn(&Location) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_with_destination(mode, paths, move |source| operation(source).map(|()| None))
+    }
+
+    fn start_with_destination(
+        mode: Mode,
+        paths: Vec<Location>,
+        operation: impl Fn(&Location) -> io::Result<Option<Location>> + Send + 'static,
     ) -> io::Result<Self> {
         let total = paths.len();
         let (send, updates) = mpsc::channel();
@@ -199,12 +224,32 @@ impl Transfer {
     pub(crate) fn poll(&mut self, clipboard: &mut Option<Clipboard>) -> Option<String> {
         loop {
             match self.updates.try_recv() {
-                Ok(Update::Item(source, Ok(()))) => {
+                Ok(Update::Item(source, Ok(destination))) => {
                     self.succeeded += 1;
-                    if matches!(self.mode, Mode::Move | Mode::Trash)
-                        && let Some(clipboard) = clipboard
-                    {
-                        clipboard.paths.retain(|path| path != &source);
+                    if let Some(clipboard) = clipboard {
+                        if let (Location::Remote(source), Some(Location::Remote(destination))) =
+                            (&source, destination)
+                        {
+                            use gio::prelude::*;
+
+                            let source = gio::File::for_uri(source);
+                            let destination = gio::File::for_uri(&destination);
+                            for path in &mut clipboard.paths {
+                                if let Location::Remote(uri) = path {
+                                    let queued = gio::File::for_uri(uri);
+                                    if source.equal(&queued) {
+                                        *uri = destination.uri().to_string();
+                                    } else if let Some(relative) = source.relative_path(&queued) {
+                                        *uri = destination
+                                            .resolve_relative_path(relative)
+                                            .uri()
+                                            .to_string();
+                                    }
+                                }
+                            }
+                        } else if matches!(self.mode, Mode::Move | Mode::Trash) {
+                            clipboard.paths.retain(|path| path != &source);
+                        }
                     }
                 }
                 Ok(Update::Item(source, Err(error))) => {

@@ -197,7 +197,7 @@ enum InputAction {
     NewFile,
     Search,
     SelectPattern,
-    Rename(OsString),
+    Rename(Location),
 }
 
 struct Input {
@@ -895,7 +895,11 @@ impl Browser {
                 .and_then(|name| name.to_str())
                 .unwrap_or_default()
                 .to_owned();
-            self.start_input(InputAction::Rename(entry.name.clone()), text);
+            let source = entry.remote_uri.as_ref().map_or_else(
+                || Location::Local(tab.directory.join(&entry.name)),
+                |uri| Location::Remote(uri.clone()),
+            );
+            self.start_input(InputAction::Rename(source), text);
         }
     }
 
@@ -996,14 +1000,17 @@ impl Browser {
                 }
                 fs::File::create_new(tab.directory.join(name))?;
             }
-            InputAction::Rename(original) => {
-                let source = tab.directory.join(original);
+            InputAction::Rename(Location::Remote(uri)) => {
+                self.transfer = Some(Transfer::rename_remote(uri.clone(), name.clone())?);
+                return Ok(());
+            }
+            InputAction::Rename(Location::Local(source)) => {
                 let path = source.with_file_name(name);
-                transfer::rename(&source, &path)?;
+                transfer::rename(source, &path)?;
                 if let Some(clipboard) = &mut self.clipboard {
                     for queued in &mut clipboard.paths {
                         if let Location::Local(queued) = queued
-                            && let Ok(relative) = queued.strip_prefix(&source)
+                            && let Ok(relative) = queued.strip_prefix(source)
                         {
                             *queued = if relative.as_os_str().is_empty() {
                                 path.clone()
@@ -1595,7 +1602,7 @@ impl Browser {
         if self.tabs[self.active].remote_uri.is_some()
             && matches!(
                 (key.code, key.modifiers),
-                (KeyCode::F(2) | KeyCode::Delete, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
+                (KeyCode::Delete, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
             )
         {
             self.status = Some("This action currently needs a local folder".into());

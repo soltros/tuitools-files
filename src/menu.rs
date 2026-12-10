@@ -148,6 +148,7 @@ const LOCAL_ITEM: &[Item] = &[
 ];
 
 const REMOTE_ITEM: &[Item] = &[
+    key("Rename", "F2", F(2), NONE),
     key("Open", "Enter", Enter, NONE),
     item("Open With…", "", Command::OpenWith),
     key("Cut", "Ctrl+X", Char('x'), CTRL),
