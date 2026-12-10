@@ -50,7 +50,7 @@ pub(crate) fn transfer(mode: Mode, source: &Location, destination: &Location) ->
     let staged = staging.child("item");
     let result = copy_tree(&source, &staged, &staging_name)
         .and_then(|()| staged.move_(&target, FileCopyFlags::NO_FALLBACK_FOR_MOVE, cancel, None));
-    let cleanup = remove_staging(&staging);
+    let cleanup = delete_tree(&staging, true);
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(io::Error::other(error)),
@@ -100,9 +100,17 @@ fn copy_tree(source: &File, target: &File, staging_name: &str) -> Result<(), gio
     Ok(())
 }
 
-fn remove_staging(staging: &File) -> Result<(), gio::glib::Error> {
+pub(crate) fn delete(location: &Location) -> io::Result<()> {
+    let target = file(location);
+    let directory = target
+        .query_file_type(FileQueryInfoFlags::NOFOLLOW_SYMLINKS, Cancellable::NONE)
+        == FileType::Directory;
+    delete_tree(&target, directory).map_err(io::Error::other)
+}
+
+fn delete_tree(root: &File, directory: bool) -> Result<(), gio::glib::Error> {
     let cancel = Cancellable::NONE;
-    let mut stack = vec![(staging.clone(), true, false)];
+    let mut stack = vec![(root.clone(), directory, false)];
     while let Some((file, directory, visited)) = stack.pop() {
         if directory && !visited {
             let children = file.enumerate_children(

@@ -219,6 +219,11 @@ impl Input {
     }
 }
 
+enum DeleteConfirmation {
+    EmptyTrash,
+    Items(Vec<Location>),
+}
+
 struct Browser {
     tabs: Vec<Tab>,
     active: usize,
@@ -230,7 +235,7 @@ struct Browser {
     preview: view::Preview,
     clipboard: Option<Clipboard>,
     transfer: Option<Transfer>,
-    confirm_empty_trash: bool,
+    delete_confirmation: Option<DeleteConfirmation>,
     places: Vec<(&'static str, PathBuf)>,
     bookmarks: Vec<bookmarks::Bookmark>,
     sidebar_offset: usize,
@@ -298,7 +303,7 @@ impl Browser {
             preview: view::Preview::default(),
             clipboard: None,
             transfer: None,
-            confirm_empty_trash: false,
+            delete_confirmation: None,
             places,
             bookmarks,
             sidebar_offset: 0,
@@ -365,16 +370,42 @@ impl Browser {
             if tab.entries.is_empty() {
                 self.status = Some("Trash is already empty".into());
             } else {
-                self.confirm_empty_trash = true;
+                self.delete_confirmation = Some(DeleteConfirmation::EmptyTrash);
             }
         }
     }
 
-    fn empty_trash(&mut self) -> io::Result<()> {
-        self.confirm_empty_trash = false;
-        self.transfer = Some(Transfer::empty_trash()?);
+    fn confirm_delete(&mut self) -> io::Result<()> {
+        let Some(request) = self.delete_confirmation.take() else {
+            return Ok(());
+        };
+        self.transfer = Some(match request {
+            DeleteConfirmation::EmptyTrash => Transfer::empty_trash()?,
+            DeleteConfirmation::Items(paths) => Transfer::delete(paths)?,
+        });
         self.status = None;
         Ok(())
+    }
+
+    fn request_delete(&mut self) {
+        if self.transfer.is_some() || self.device_busy {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let paths = if tab.trash {
+            tab.selected
+                .iter()
+                .filter_map(|&index| tab.entries[index].trashed.as_ref())
+                .map(|item| Location::Remote(item.uri.clone()))
+                .collect()
+        } else {
+            self.selected_paths()
+        };
+        if paths.is_empty() {
+            self.status = Some("Select at least one item first".into());
+        } else {
+            self.delete_confirmation = Some(DeleteConfirmation::Items(paths));
+        }
     }
 
     fn restore_selection(&mut self) -> io::Result<()> {
@@ -1484,12 +1515,12 @@ impl Browser {
     }
 
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
-        if self.confirm_empty_trash {
+        if self.delete_confirmation.is_some() {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => {
-                    self.confirm_empty_trash = false
+                    self.delete_confirmation = None
                 }
-                KeyCode::Char('y' | 'Y') => self.empty_trash()?,
+                KeyCode::Char('y' | 'Y') => self.confirm_delete()?,
                 _ => {}
             }
             return Ok(false);
@@ -1602,7 +1633,7 @@ impl Browser {
         if self.tabs[self.active].remote_uri.is_some()
             && matches!(
                 (key.code, key.modifiers),
-                (KeyCode::Delete, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
+                (KeyCode::Delete, KeyModifiers::NONE) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
             )
         {
             self.status = Some("This action currently needs a local folder".into());
@@ -1614,7 +1645,8 @@ impl Browser {
                     self.restore_selection()?;
                     return Ok(false);
                 }
-                (KeyCode::F(2) | KeyCode::F(7) | KeyCode::Delete, _)
+                (KeyCode::F(2) | KeyCode::F(7), _)
+                | (KeyCode::Delete, KeyModifiers::NONE)
                 | (KeyCode::Char('c' | 'x' | 'v' | 'f' | 'h'), KeyModifiers::CONTROL) => {
                     return Ok(false);
                 }
@@ -1659,6 +1691,7 @@ impl Browser {
                 self.start_input(InputAction::NewFolder, String::new());
             }
             (KeyCode::Delete, KeyModifiers::NONE) => self.trash_selection()?,
+            (KeyCode::Delete, KeyModifiers::SHIFT) => self.request_delete(),
             (KeyCode::F(3), _) => self.toggle_split()?,
             (KeyCode::F(9), _) => self.show_info = !self.show_info,
             (KeyCode::Tab, KeyModifiers::NONE) if self.split.is_some() => {
@@ -1763,12 +1796,12 @@ impl Browser {
             None
         };
         let point = Position::new(mouse.column, mouse.row);
-        if self.confirm_empty_trash {
+        if self.delete_confirmation.is_some() {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if areas.empty_trash_confirm.contains(point) {
-                    self.empty_trash()?;
-                } else if areas.empty_trash_cancel.contains(point) {
-                    self.confirm_empty_trash = false;
+                if areas.delete_confirm.contains(point) {
+                    self.confirm_delete()?;
+                } else if areas.delete_cancel.contains(point) {
+                    self.delete_confirmation = None;
                 }
             }
             return Ok(false);
@@ -2277,6 +2310,48 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_delete_requires_confirmation_and_does_not_follow_links() {
+        let workspace = tempfile::tempdir().unwrap();
+        let directory = workspace.path().join("files");
+        let selected = directory.join("selected");
+        let outside = workspace.path().join("outside");
+        fs::create_dir_all(&selected).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "untouched").unwrap();
+        fs::write(selected.join("contents"), "delete").unwrap();
+        std::os::unix::fs::symlink(&outside, selected.join("link")).unwrap();
+        let mut browser = Browser::new(directory).unwrap();
+        wait_for_listing(&mut browser);
+        browser
+            .key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+            .unwrap();
+        let delete = KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT);
+        browser.key(delete).unwrap();
+        assert!(selected.exists());
+        browser
+            .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(selected.exists());
+        browser.key(delete).unwrap();
+        browser
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while browser.transfer.is_some() {
+            assert!(Instant::now() < deadline);
+            browser.poll_transfer();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait_for_listing(&mut browser);
+        assert!(!selected.exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep")).unwrap(),
+            "untouched"
+        );
+        assert!(browser.tabs[0].entries.is_empty());
+    }
 
     #[test]
     fn new_empty_file_selects_the_result_and_does_not_replace_existing_content() {

@@ -35,6 +35,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | F7 or Ctrl+Shift+N | Create a folder locally or on a writable GVfs share |
 | File → New empty file, or right-click empty space in a folder | Create an empty file |
 | Delete | Move the selection to the desktop Trash using `gio` |
+| Shift+Delete | Permanently delete the selection after confirmation |
 | Click a device under Devices | Open a mounted volume or mount an available one |
 | Click the eject icon or press Alt+E in the mounted folder | Eject or unmount the device |
 | Click Browse Network or enter a GVfs URI | Open available network locations and shares |

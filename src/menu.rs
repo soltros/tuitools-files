@@ -44,6 +44,7 @@ pub(crate) struct Item {
 }
 
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 const ALT: KeyModifiers = KeyModifiers::ALT;
 const NONE: KeyModifiers = KeyModifiers::NONE;
 
@@ -97,6 +98,7 @@ const EDIT_ITEMS: &[Item] = &[
     key("Select by Pattern…", "Ctrl+S", Char('s'), CTRL),
     key("Rename", "F2", F(2), NONE),
     key("Move to Trash", "Delete", Delete, NONE),
+    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     key("Restore from Trash", "R", Char('r'), NONE),
 ];
 
@@ -144,10 +146,12 @@ const LOCAL_ITEM: &[Item] = &[
     key("Copy", "Ctrl+C", Char('c'), CTRL),
     key("Rename", "F2", F(2), NONE),
     key("Move to Trash", "Delete", Delete, NONE),
+    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     item("Show Info", "", Command::ShowInfo),
 ];
 
 const REMOTE_ITEM: &[Item] = &[
+    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     key("Rename", "F2", F(2), NONE),
     key("Open", "Enter", Enter, NONE),
     item("Open With…", "", Command::OpenWith),
@@ -157,6 +161,7 @@ const REMOTE_ITEM: &[Item] = &[
 ];
 
 const TRASHED_ITEM: &[Item] = &[
+    key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     key("Restore", "R", Char('r'), NONE),
     key("Empty Trash…", "E", Char('e'), NONE),
     item("Show Info", "", Command::ShowInfo),

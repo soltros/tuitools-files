@@ -25,6 +25,7 @@ pub(crate) enum Mode {
     Copy,
     Move,
     Trash,
+    Delete,
     Restore,
     EmptyTrash,
     CreateFile,
@@ -38,6 +39,7 @@ impl Mode {
             Self::Copy => "Copy",
             Self::Move => "Move",
             Self::Trash => "Trash",
+            Self::Delete => "Delete permanently",
             Self::Restore => "Restore",
             Self::EmptyTrash => "Empty Trash",
             Self::CreateFile => "Create file",
@@ -87,6 +89,30 @@ impl Transfer {
                     .args(["trash", "--"])
                     .arg(argument(source)),
             )
+        })
+    }
+
+    pub(crate) fn delete(paths: Vec<Location>) -> io::Result<Self> {
+        let targets: std::collections::BTreeSet<_> = paths.into_iter().collect();
+        let paths = targets
+            .iter()
+            .filter(|target| {
+                if let Location::Local(path) = target {
+                    return !path
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| targets.contains(&Location::Local(parent.to_path_buf())));
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        Self::start(Mode::Delete, paths, |source| match source {
+            Location::Local(path) if fs::symlink_metadata(path)?.is_dir() => {
+                fs::remove_dir_all(path)
+            }
+            Location::Local(path) => fs::remove_file(path),
+            Location::Remote(_) => remote_transfer::delete(source),
         })
     }
 
@@ -247,7 +273,7 @@ impl Transfer {
                                     }
                                 }
                             }
-                        } else if matches!(self.mode, Mode::Move | Mode::Trash) {
+                        } else if matches!(self.mode, Mode::Move | Mode::Trash | Mode::Delete) {
                             clipboard.paths.retain(|path| path != &source);
                         }
                     }

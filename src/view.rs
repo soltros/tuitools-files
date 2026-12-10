@@ -68,8 +68,8 @@ pub(crate) struct Areas {
     pub connect_server: Rect,
     pub restore_button: Rect,
     pub empty_trash_button: Rect,
-    pub empty_trash_confirm: Rect,
-    pub empty_trash_cancel: Rect,
+    pub delete_confirm: Rect,
+    pub delete_cancel: Rect,
     pub shell: Rect,
     pub tabs: Rect,
     pub first_tab: usize,
@@ -1299,7 +1299,27 @@ fn draw_status(frame: &mut Frame, area: Rect, browser: &Browser) {
     frame.render_widget(Paragraph::new(count).style(Style::default().fg(TEXT)), rail);
 }
 
-fn draw_empty_trash_confirmation(frame: &mut Frame, areas: &mut Areas) -> Rect {
+fn draw_delete_confirmation(
+    frame: &mut Frame,
+    request: &crate::DeleteConfirmation,
+    areas: &mut Areas,
+) -> Rect {
+    let (title, prompt, action) = match request {
+        crate::DeleteConfirmation::EmptyTrash => (
+            " Empty Trash? ",
+            "Permanently delete everything in Trash?".to_owned(),
+            "Empty Trash (Y)",
+        ),
+        crate::DeleteConfirmation::Items(paths) => (
+            " Delete Permanently? ",
+            if paths.len() == 1 {
+                "Permanently delete the selected item?".to_owned()
+            } else {
+                format!("Permanently delete {} selected items?", paths.len())
+            },
+            "Delete (Y)",
+        ),
+    };
     let screen = frame.area();
     let width = screen.width.min(49);
     let height = screen.height.min(6);
@@ -1310,7 +1330,7 @@ fn draw_empty_trash_confirmation(frame: &mut Frame, areas: &mut Areas) -> Rect {
         height,
     );
     frame.render_widget(Clear, popup);
-    let block = panel(" Empty Trash? ", Borders::ALL)
+    let block = panel(title, Borders::ALL)
         .border_type(BorderType::Rounded)
         .style(Style::default().fg(TEXT).bg(TOOLBAR));
     let inner = block.inner(popup);
@@ -1318,15 +1338,13 @@ fn draw_empty_trash_confirmation(frame: &mut Frame, areas: &mut Areas) -> Rect {
     let [message, buttons] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
     frame.render_widget(
-        Paragraph::new("Permanently delete everything in Trash?")
-            .centered()
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(prompt).centered().wrap(Wrap { trim: true }),
         message,
     );
     let [cancel, confirm] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(buttons);
-    areas.empty_trash_cancel = cancel;
-    areas.empty_trash_confirm = confirm;
+    areas.delete_cancel = cancel;
+    areas.delete_confirm = confirm;
     frame.render_widget(
         Paragraph::new("Cancel (Esc)")
             .centered()
@@ -1334,7 +1352,7 @@ fn draw_empty_trash_confirmation(frame: &mut Frame, areas: &mut Areas) -> Rect {
         cancel,
     );
     frame.render_widget(
-        Paragraph::new("Empty Trash (Y)")
+        Paragraph::new(action)
             .centered()
             .style(Style::default().fg(Color::Rgb(239, 151, 143))),
         confirm,
@@ -1539,8 +1557,8 @@ pub(crate) fn draw(
         })
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(Line::from(hints)), shortcuts);
-    if browser.confirm_empty_trash {
-        let popup = draw_empty_trash_confirmation(frame, &mut areas);
+    if let Some(request) = &browser.delete_confirmation {
+        let popup = draw_delete_confirmation(frame, request, &mut areas);
         if let Some(font) = font.as_mut() {
             font.exclude(popup);
         }
@@ -1921,25 +1939,29 @@ mod tests {
         browser
             .mouse(click(areas.empty_trash_button), &areas)
             .unwrap();
-        assert!(browser.confirm_empty_trash);
+        assert!(matches!(
+            browser.delete_confirmation,
+            Some(crate::DeleteConfirmation::EmptyTrash)
+        ));
         assert!(browser.transfer.is_none());
 
         terminal
             .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
-        assert!(!areas.empty_trash_confirm.is_empty());
-        browser
-            .mouse(click(areas.empty_trash_cancel), &areas)
-            .unwrap();
-        assert!(!browser.confirm_empty_trash);
+        assert!(!areas.delete_confirm.is_empty());
+        browser.mouse(click(areas.delete_cancel), &areas).unwrap();
+        assert!(browser.delete_confirmation.is_none());
         browser
             .key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
             .unwrap();
-        assert!(browser.confirm_empty_trash);
+        assert!(matches!(
+            browser.delete_confirmation,
+            Some(crate::DeleteConfirmation::EmptyTrash)
+        ));
         browser
             .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        assert!(!browser.confirm_empty_trash);
+        assert!(browser.delete_confirmation.is_none());
         assert!(browser.transfer.is_none());
         assert!(root.path().join("fixture").is_file());
     }
