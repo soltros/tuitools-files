@@ -1551,6 +1551,7 @@ impl Browser {
 mod bookmarks;
 mod devices;
 mod icon_font;
+mod kitty_graphics;
 mod listing;
 mod mount;
 mod remote;
@@ -1612,7 +1613,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
             if areas.shell.is_empty() {
                 browser.shell_focused = false;
             }
-            if let Some(font) = &font {
+            if let Some(font) = &mut font {
                 font.finish_frame()?;
             }
             dirty = false;

@@ -16,7 +16,7 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use crate::sixel;
+use crate::{kitty_graphics, sixel};
 
 pub(crate) const ROWS: usize = 4;
 const WIDTH: usize = 8;
@@ -28,6 +28,9 @@ pub(crate) struct IconFont {
     font: Font,
     masks: HashMap<char, Option<Mask>>,
     sixel_cell: Option<(u16, u16)>,
+    kitty: Option<kitty_graphics::Graphics>,
+    kitty_size: (usize, usize),
+    kitty_icons: HashMap<(char, Color), Option<u32>>,
     images: Vec<sixel::Image>,
     image_cache: HashMap<ImageKey, Option<Arc<str>>>,
 }
@@ -62,12 +65,25 @@ impl IconFont {
             font,
             masks: HashMap::new(),
             sixel_cell: None,
+            kitty: kitty_graphics::supported().then(kitty_graphics::Graphics::new),
+            kitty_size: (0, 0),
+            kitty_icons: HashMap::new(),
             images: Vec::new(),
             image_cache: HashMap::new(),
         })
     }
 
     pub(crate) fn begin_frame(&mut self) -> std::io::Result<()> {
+        if let Some(kitty) = &mut self.kitty {
+            let size = kitty_graphics::pixel_size(ROWS);
+            if self.kitty_size != size {
+                kitty.clear()?;
+                self.kitty_icons.clear();
+                self.kitty_size = size;
+            }
+            kitty.begin_frame();
+            return Ok(());
+        }
         let cell = sixel::cell_size();
         sixel::erase(&self.images)?;
         self.images.clear();
@@ -78,8 +94,12 @@ impl IconFont {
         Ok(())
     }
 
-    pub(crate) fn finish_frame(&self) -> std::io::Result<()> {
-        sixel::paint(&self.images)
+    pub(crate) fn finish_frame(&mut self) -> std::io::Result<()> {
+        if let Some(kitty) = &mut self.kitty {
+            kitty.finish_frame()
+        } else {
+            sixel::paint(&self.images)
+        }
     }
 
     pub(crate) fn image(
@@ -89,6 +109,38 @@ impl IconFont {
         background: Color,
         area: Rect,
     ) -> bool {
+        if let Some(kitty) = &mut self.kitty {
+            let columns = kitty_graphics::COLUMNS;
+            if area.width < columns || usize::from(area.height) <= ROWS {
+                return false;
+            }
+            let (width, height) = self.kitty_size;
+            let id = *self
+                .kitty_icons
+                .entry((glyph, foreground))
+                .or_insert_with(|| {
+                    let mask = high_resolution_mask(&self.font, glyph, width, height)?;
+                    let Color::Rgb(r, g, b) = blend(foreground, background, 255) else {
+                        return None;
+                    };
+                    let rgba = mask
+                        .into_iter()
+                        .flat_map(|alpha| [r, g, b, alpha])
+                        .collect();
+                    Some(kitty.add(width, height, rgba))
+                });
+            if let Some(id) = id {
+                let area = Rect::new(
+                    area.x + (area.width - columns) / 2,
+                    area.y,
+                    columns,
+                    ROWS as u16,
+                );
+                kitty.place(id, area);
+                return true;
+            }
+            return false;
+        }
         let Some((cell_width, cell_height)) = self.sixel_cell else {
             return false;
         };
