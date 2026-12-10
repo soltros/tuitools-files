@@ -981,10 +981,13 @@ fn draw_menu(frame: &mut Frame, bar: Rect, open: &crate::menu::Open, areas: &mut
         .max()
         .unwrap_or(20)
         .min(usize::from(screen.width)) as u16;
+    let preferred = open.anchor.map_or((x, bar.bottom()), |point| {
+        (point.x, point.y.saturating_add(1))
+    });
     let height = (items.len() as u16 + 2).min(screen.bottom().saturating_sub(bar.bottom()));
     let popup = Rect::new(
-        x.min(screen.right().saturating_sub(width)),
-        bar.bottom(),
+        preferred.0.min(screen.right().saturating_sub(width)),
+        preferred.1.min(screen.bottom().saturating_sub(height)),
         width,
         height,
     );
@@ -1470,5 +1473,58 @@ mod tests {
             browser.input.as_ref().map(|input| &input.action),
             Some(crate::InputAction::NewFolder)
         ));
+    }
+    #[test]
+    fn right_click_context_copy_keeps_the_existing_selection() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("one.txt"), "").unwrap();
+        fs::write(directory.path().join("two.txt"), "").unwrap();
+        let mut browser = Browser::new(directory.path().to_path_buf()).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        browser.tabs[0].select(1, KeyModifiers::SHIFT);
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        let mut areas = Areas::default();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+
+        let rows = areas.panes[0].unwrap().rows;
+        let point = ratatui::layout::Position::new(rows.x + 1, rows.y);
+        browser
+            .mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Right),
+                    column: point.x,
+                    row: point.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &areas,
+            )
+            .unwrap();
+        assert_eq!(browser.tabs[0].selected.len(), 2);
+        assert!(browser.children.is_empty());
+        assert!(matches!(
+            browser.menu.as_ref().map(|open| open.menu),
+            Some(crate::menu::Menu::Context(crate::menu::Context::LocalItem))
+        ));
+
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        browser
+            .mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: areas.menu_items.x + 1,
+                    row: areas.menu_items.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &areas,
+            )
+            .unwrap();
+        assert!(browser.menu.is_none());
+        assert_eq!(browser.clipboard.as_ref().unwrap().paths.len(), 2);
     }
 }

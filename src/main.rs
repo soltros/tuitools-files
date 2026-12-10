@@ -522,6 +522,14 @@ impl Browser {
                 continue;
             };
             tab.mount_prompt = None;
+            if index == self.active
+                && self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|open| matches!(open.menu, menu::Menu::Context(_)))
+            {
+                self.menu = None;
+            }
             changed = true;
             let (directory, entries) = match result {
                 Ok(result) => result,
@@ -1175,6 +1183,52 @@ impl Browser {
         }
     }
 
+    fn item_at(tab: &Tab, rows: Rect, point: Position) -> Option<usize> {
+        if !rows.contains(point) {
+            return None;
+        }
+        let row = usize::from(point.y - rows.y);
+        let index = if tab.icons {
+            let column = usize::from(point.x - rows.x) / view::tile_width(rows);
+            let row = row / view::TILE_HEIGHT;
+            if column >= tab.tile_columns || row >= view::tile_rows(rows) {
+                return None;
+            }
+            (tab.tile_offset + row) * tab.tile_columns + column
+        } else {
+            tab.cursor.offset() + row
+        };
+        (index < tab.entries.len()).then_some(index)
+    }
+
+    fn open_context(&mut self, index: Option<usize>, anchor: Option<Position>) {
+        use menu::Context;
+        let tab = &mut self.tabs[self.active];
+        if tab.listing.is_some() {
+            return;
+        }
+        if let Some(index) = index {
+            if tab.selected.contains(&index) {
+                tab.cursor.select(Some(index));
+            } else {
+                tab.select(index, KeyModifiers::NONE);
+            }
+        }
+        let context = match (tab.trash, tab.remote_uri.is_some(), index.is_some()) {
+            (true, _, true) => Context::TrashedItem,
+            (true, _, false) => Context::TrashFolder,
+            (false, true, true) => Context::RemoteItem,
+            (false, true, false) => Context::RemoteFolder,
+            (false, false, true) => Context::LocalItem,
+            (false, false, false) => Context::LocalFolder,
+        };
+        self.shell_focused = false;
+        self.last_click = None;
+        let mut open = menu::Open::new(menu::Menu::Context(context));
+        open.anchor = anchor;
+        self.menu = Some(open);
+    }
+
     fn menu_command(&mut self, command: menu::Command) -> io::Result<bool> {
         if matches!(command, menu::Command::Text) {
             return Ok(false);
@@ -1192,6 +1246,7 @@ impl Browser {
             ))?,
             menu::Command::Trash => self.open_trash()?,
             menu::Command::Shortcuts => self.menu = Some(menu::Open::new(menu::Menu::Shortcuts)),
+            menu::Command::ShowInfo => self.show_info = true,
             menu::Command::Text => {}
         }
         Ok(false)
@@ -1249,6 +1304,11 @@ impl Browser {
             return Ok(false);
         }
         if !self.shell_focused {
+            if key.code == KeyCode::F(10) && key.modifiers == KeyModifiers::SHIFT {
+                let index = self.tabs[self.active].cursor.selected();
+                self.open_context(index, None);
+                return Ok(false);
+            }
             let requested = match (key.code, key.modifiers) {
                 (KeyCode::F(10), KeyModifiers::NONE) => Some(menu::Menu::File),
                 (KeyCode::Char(ch), KeyModifiers::ALT) if ch != 'e' => menu::Menu::from_letter(ch),
@@ -1466,6 +1526,8 @@ impl Browser {
                 }
                 return Ok(false);
             }
+        } else if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+            self.menu = None;
         } else if self.menu.is_some() {
             return Ok(false);
         }
@@ -1493,7 +1555,7 @@ impl Browser {
             && pane.tab != self.active
             && matches!(
                 mouse.kind,
-                MouseEventKind::Down(MouseButton::Left)
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
                     | MouseEventKind::ScrollDown
                     | MouseEventKind::ScrollUp
             )
@@ -1572,23 +1634,12 @@ impl Browser {
             MouseEventKind::ScrollDown if areas.places.contains(point) => {
                 self.sidebar_offset = (self.sidebar_offset + 3).min(areas.sidebar_scroll_limit);
             }
-            MouseEventKind::Down(MouseButton::Left)
-                if files.contains(point) && self.tabs[self.active].listing.is_none() =>
-            {
-                let tab = &self.tabs[self.active];
-                let row = usize::from(point.y - files.y);
-                let index = if tab.icons {
-                    let column = usize::from(point.x - files.x) / view::tile_width(files);
-                    if column >= tab.tile_columns
-                        || row / view::TILE_HEIGHT >= view::tile_rows(files)
-                    {
-                        return Ok(false);
-                    }
-                    (tab.tile_offset + row / view::TILE_HEIGHT) * tab.tile_columns + column
-                } else {
-                    tab.cursor.offset() + row
-                };
-                if index < self.tabs[self.active].entries.len() {
+            MouseEventKind::Down(MouseButton::Right) if files.contains(point) => {
+                let index = Self::item_at(&self.tabs[self.active], files, point);
+                self.open_context(index, Some(point));
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.tabs[self.active].listing.is_none() => {
+                if let Some(index) = Self::item_at(&self.tabs[self.active], files, point) {
                     self.tabs[self.active].select(index, mouse.modifiers);
                     let double_click = self.last_click.take().is_some_and(|(previous, time)| {
                         mouse.modifiers.is_empty()

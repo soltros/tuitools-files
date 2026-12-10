@@ -19,6 +19,8 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Alt+2 or click Details | Show the file list and columns |
 | Ctrl+F or click Search | Search the current folder and its subfolders by filename, with results appearing as they are found |
 | Esc in search results | Return to the folder |
+| Right-click a file, folder, or empty space | Open a context menu for that part of the file pane |
+| Shift+F10 | Open the context menu for the focused item |
 | Click a menu or press F10 | Open the menu bar. Use arrows and Enter to choose an action |
 | Click > or press Alt+O | Show or hide the view controls |
 | F9 or click Info | Toggle the Info sidebar |

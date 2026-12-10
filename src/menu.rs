@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Position;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Menu {
@@ -9,6 +10,17 @@ pub(crate) enum Menu {
     Bookmarks,
     Help,
     Shortcuts,
+    Context(Context),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Context {
+    LocalItem,
+    RemoteItem,
+    TrashedItem,
+    LocalFolder,
+    RemoteFolder,
+    TrashFolder,
 }
 
 #[derive(Clone, Copy)]
@@ -19,6 +31,7 @@ pub(crate) enum Command {
     Trash,
     Shortcuts,
     Text,
+    ShowInfo,
 }
 
 pub(crate) struct Item {
@@ -118,6 +131,41 @@ const SHORTCUTS_ITEMS: &[Item] = &[
     item("Dismiss menu", "Esc", Command::Text),
 ];
 
+const LOCAL_ITEM: &[Item] = &[
+    key("Open", "Enter", Enter, NONE),
+    key("Cut", "Ctrl+X", Char('x'), CTRL),
+    key("Copy", "Ctrl+C", Char('c'), CTRL),
+    key("Rename", "F2", F(2), NONE),
+    key("Move to Trash", "Delete", Delete, NONE),
+    item("Show Info", "", Command::ShowInfo),
+];
+
+const REMOTE_ITEM: &[Item] = &[
+    key("Open", "Enter", Enter, NONE),
+    key("Cut", "Ctrl+X", Char('x'), CTRL),
+    key("Copy", "Ctrl+C", Char('c'), CTRL),
+    item("Show Info", "", Command::ShowInfo),
+];
+
+const TRASHED_ITEM: &[Item] = &[
+    key("Restore", "R", Char('r'), NONE),
+    item("Show Info", "", Command::ShowInfo),
+];
+
+const LOCAL_FOLDER: &[Item] = &[
+    key("New folder", "F7", F(7), NONE),
+    key("Paste", "Ctrl+V", Char('v'), CTRL),
+    key("Search files", "Ctrl+F", Char('f'), CTRL),
+    key("Refresh", "F5", F(5), NONE),
+];
+
+const REMOTE_FOLDER: &[Item] = &[
+    key("Paste", "Ctrl+V", Char('v'), CTRL),
+    key("Refresh", "F5", F(5), NONE),
+];
+
+const TRASH_FOLDER: &[Item] = &[key("Refresh", "F5", F(5), NONE)];
+
 impl Menu {
     pub(crate) fn from_letter(ch: char) -> Option<Self> {
         match ch {
@@ -147,6 +195,14 @@ impl Menu {
             Self::Bookmarks => BOOKMARKS_ITEMS,
             Self::Help => HELP_ITEMS,
             Self::Shortcuts => SHORTCUTS_ITEMS,
+            Self::Context(context) => match context {
+                Context::LocalItem => LOCAL_ITEM,
+                Context::RemoteItem => REMOTE_ITEM,
+                Context::TrashedItem => TRASHED_ITEM,
+                Context::LocalFolder => LOCAL_FOLDER,
+                Context::RemoteFolder => REMOTE_FOLDER,
+                Context::TrashFolder => TRASH_FOLDER,
+            },
         }
     }
 }
@@ -154,17 +210,26 @@ impl Menu {
 pub(crate) struct Open {
     pub menu: Menu,
     pub selection: usize,
+    pub anchor: Option<Position>,
 }
 
 impl Open {
     pub(crate) fn new(menu: Menu) -> Self {
-        Self { menu, selection: 0 }
+        Self {
+            menu,
+            selection: 0,
+            anchor: None,
+        }
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<Command> {
         match key.code {
-            KeyCode::Left => *self = Self::new(self.menu.neighbor(-1)),
-            KeyCode::Right => *self = Self::new(self.menu.neighbor(1)),
+            KeyCode::Left if !matches!(self.menu, Menu::Context(_)) => {
+                *self = Self::new(self.menu.neighbor(-1))
+            }
+            KeyCode::Right if !matches!(self.menu, Menu::Context(_)) => {
+                *self = Self::new(self.menu.neighbor(1))
+            }
             KeyCode::Up => self.selection = self.selection.saturating_sub(1),
             KeyCode::Down => self.selection = (self.selection + 1).min(self.menu.items().len() - 1),
             KeyCode::Home => self.selection = 0,
