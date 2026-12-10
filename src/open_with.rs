@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
@@ -26,16 +27,19 @@ pub(crate) struct Picker {
     pub launching: bool,
     choice: Sender<(usize, Action)>,
     updates: Receiver<Update>,
+    cancel: Cancellable,
 }
 
 impl Picker {
     pub(crate) fn start(location: Location, title: String) -> io::Result<Self> {
         let (send, updates) = mpsc::channel();
         let (choice, selected) = mpsc::channel();
+        let cancel = Cancellable::new();
+        let worker_cancel = cancel.clone();
         thread::Builder::new()
             .name("open-with".into())
             .spawn(move || {
-                if let Some(result) = choose(&location, &send, selected) {
+                if let Some(result) = choose(&location, &send, selected, &worker_cancel) {
                     let _ = send.send(Update::Finished(result));
                 }
             })?;
@@ -46,6 +50,7 @@ impl Picker {
             launching: false,
             choice,
             updates,
+            cancel,
         })
     }
 
@@ -77,10 +82,17 @@ impl Picker {
     }
 }
 
+impl Drop for Picker {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 fn choose(
     location: &Location,
     updates: &Sender<Update>,
     selection: Receiver<(usize, Action)>,
+    cancel: &Cancellable,
 ) -> Option<io::Result<String>> {
     let file = match location {
         Location::Local(path) => File::for_path(path),
@@ -89,7 +101,7 @@ fn choose(
     let info = match file.query_info(
         "standard::content-type",
         FileQueryInfoFlags::NONE,
-        Cancellable::NONE,
+        Some(cancel),
     ) {
         Ok(info) => info,
         Err(error) => return Some(Err(io::Error::other(error))),
@@ -108,21 +120,36 @@ fn choose(
         }
     };
     let default = AppInfo::default_for_type(&mime, needs_uri).filter(supported);
-    let mut apps = Vec::new();
+    let mut apps = Vec::<AppInfo>::new();
+    let mut ids = HashSet::new();
+    let mut append = |app: AppInfo| {
+        let distinct = match app.id() {
+            Some(id) => ids.insert(id),
+            None => !apps.iter().any(|other| other.equal(&app)),
+        };
+        if distinct {
+            apps.push(app);
+        }
+    };
     if let Some(app) = default.clone() {
-        apps.push(app);
+        append(app);
     }
     for app in AppInfo::all_for_type(&mime) {
-        if app.should_show() && supported(&app) && !apps.iter().any(|other| other.equal(&app)) {
-            apps.push(app);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if app.should_show() && supported(&app) {
+            append(app);
         }
     }
     let mut others = AppInfo::all();
+    others.retain(|app| app.should_show() && supported(app));
     others.sort_by_cached_key(|app| app.display_name().to_lowercase());
     for app in others {
-        if app.should_show() && supported(&app) && !apps.iter().any(|other| other.equal(&app)) {
-            apps.push(app);
+        if cancel.is_cancelled() {
+            return None;
         }
+        append(app);
     }
     if apps.is_empty() {
         return Some(Err(io::Error::new(

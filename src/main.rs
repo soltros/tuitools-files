@@ -2,8 +2,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     env,
     ffi::{CString, OsStr, OsString},
-    fs,
-    io::{self, stdout},
+    fs, io,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -11,16 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::{
-    event::{
-        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    },
-    execute,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    DefaultTerminal,
     layout::{Position, Rect},
     widgets::ListState,
 };
@@ -232,7 +223,7 @@ struct Browser {
     menu: Option<menu::Open>,
     open_with: Option<open_with::Picker>,
     shell_focused: bool,
-    preview: view::Preview,
+    preview: preview::Preview,
     clipboard: Option<Clipboard>,
     transfer: Option<Transfer>,
     delete_confirmation: Option<DeleteConfirmation>,
@@ -300,7 +291,7 @@ impl Browser {
             menu: None,
             open_with: None,
             shell_focused: false,
-            preview: view::Preview::default(),
+            preview: preview::Preview::default(),
             clipboard: None,
             transfer: None,
             delete_confirmation: None,
@@ -2020,8 +2011,10 @@ mod listing;
 mod menu;
 mod mount;
 mod open_with;
+mod preview;
 mod remote;
 mod remote_transfer;
+mod runtime;
 mod search;
 mod shell;
 mod sixel;
@@ -2031,118 +2024,7 @@ use listing::Location;
 use search::Search;
 mod view;
 use transfer::{Clipboard, Mode, Transfer};
-use view::{Areas, TAB_WIDTH, draw, visible_tabs};
-
-fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
-    browser.device_monitor = devices::Monitor::start().ok();
-    let mut font_request = icon_font::IconFont::load_async();
-    let mut font: Option<icon_font::IconFont> = None;
-    let mut areas = Areas::default();
-    let mut dirty = true;
-    let mut geometry = None;
-    loop {
-        if let Ok(window) = crossterm::terminal::window_size() {
-            let size = (window.columns, window.rows, window.width, window.height);
-            if geometry.replace(size) != Some(size) {
-                if let Some(font) = &mut font {
-                    font.invalidate();
-                }
-                dirty = true;
-            }
-        }
-        dirty |= browser.poll_launches();
-        dirty |= browser.poll_transfer();
-        dirty |= browser.poll_searches();
-        dirty |= browser.poll_directories();
-        dirty |= browser.poll_devices();
-        dirty |= browser.poll_open_with();
-        dirty |= browser.preview.poll();
-        for tab in &mut browser.tabs {
-            if let Some(shell) = &mut tab.shell {
-                shell.reap_if_ended();
-            }
-        }
-        let active_tab = &browser.tabs[browser.active];
-        if active_tab.shell_visible
-            && let Some(shell) = &active_tab.shell
-        {
-            dirty |= shell.take_changed();
-            if shell.ended() {
-                browser.shell_focused = false;
-            }
-        }
-        if let Some(request) = &font_request {
-            match request.try_recv() {
-                Ok(loaded) => {
-                    font = loaded;
-                    font_request = None;
-                    dirty = true;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => font_request = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if dirty {
-            if let Some(font) = &mut font {
-                font.begin_frame()?;
-            }
-            terminal.draw(|frame| areas = draw(frame, browser, font.as_mut()))?;
-            if areas.shell.is_empty() {
-                browser.shell_focused = false;
-            }
-            if let Some(font) = &mut font {
-                font.finish_frame()?;
-            }
-            dirty = false;
-        }
-        let busy =
-            browser.tabs.iter().any(|tab| {
-                tab.listing.is_some() || tab.search.as_ref().is_some_and(Search::running)
-            }) || browser.transfer.is_some()
-                || !browser.children.is_empty()
-                || font_request.is_some()
-                || browser.preview.pending()
-                || browser.device_busy
-                || browser
-                    .open_with
-                    .as_ref()
-                    .is_some_and(|picker| picker.names.is_empty() || picker.launching)
-                || (browser.tabs[browser.active].shell_visible
-                    && browser.tabs[browser.active]
-                        .shell
-                        .as_ref()
-                        .is_some_and(|shell| !shell.ended()));
-        let timeout = if busy { 40 } else { 250 };
-        if !event::poll(Duration::from_millis(timeout))? {
-            continue;
-        }
-        let result = match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => browser.key(key),
-            Event::Mouse(mouse)
-                if !matches!(
-                    mouse.kind,
-                    MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
-                ) =>
-            {
-                browser.mouse(mouse, &areas)
-            }
-            Event::Paste(text) => browser.paste_text(&text).map(|()| false),
-            Event::Resize(_, _) | Event::FocusGained => {
-                if let Some(font) = &mut font {
-                    font.invalidate();
-                }
-                Ok(false)
-            }
-            _ => continue,
-        };
-        dirty = true;
-        match result {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(error) => browser.status = Some(error.to_string()),
-        }
-    }
-}
+use view::{Areas, TAB_WIDTH, visible_tabs};
 
 fn launch_location(argument: &OsStr) -> io::Result<Location> {
     use gio::prelude::FileExt;
@@ -2289,22 +2171,7 @@ fn main() -> io::Result<()> {
     }
     let mut browser = Browser::start(directory, reveal, show_hidden)?;
     browser.show_info = properties;
-    let mut terminal = ratatui::try_init()?;
-    let result = execute!(
-        stdout(),
-        EnableMouseCapture,
-        EnableBracketedPaste,
-        EnableFocusChange
-    )
-    .and_then(|()| run(&mut terminal, &mut browser));
-    let mouse_cleanup = execute!(
-        stdout(),
-        DisableFocusChange,
-        DisableMouseCapture,
-        DisableBracketedPaste
-    );
-    let terminal_cleanup = ratatui::try_restore();
-    result.and(mouse_cleanup).and(terminal_cleanup)
+    runtime::start(&mut browser)
 }
 
 #[cfg(test)]

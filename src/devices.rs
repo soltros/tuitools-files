@@ -1,6 +1,10 @@
 use std::{
     io,
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
     thread,
     time::Duration,
 };
@@ -50,21 +54,26 @@ impl Monitor {
                 let context = glib::MainContext::default();
                 let result = context.with_thread_default(|| {
                     let monitor = VolumeMonitor::get();
+                    let dirty = Arc::new(AtomicBool::new(true));
+                    let handlers = watch_changes(&monitor, &dirty);
                     let mut previous = None;
                     loop {
                         while context.pending() {
                             context.iteration(false);
                         }
-                        let devices = list(&monitor);
-                        if previous.as_ref() != Some(&devices) {
-                            if updates.send(Update::List(devices.clone())).is_err() {
-                                break;
+                        if dirty.swap(false, Ordering::AcqRel) {
+                            let devices = list(&monitor);
+                            if previous.as_ref() != Some(&devices) {
+                                if updates.send(Update::List(devices.clone())).is_err() {
+                                    break;
+                                }
+                                previous = Some(devices);
                             }
-                            previous = Some(devices);
                         }
                         match rx.recv_timeout(Duration::from_millis(300)) {
                             Ok(request) => {
                                 let result = operate(&context, &monitor, request);
+                                dirty.store(true, Ordering::Release);
                                 if updates.send(Update::Finished(result)).is_err() {
                                     break;
                                 }
@@ -72,6 +81,9 @@ impl Monitor {
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
+                    }
+                    for handler in handlers {
+                        monitor.disconnect(handler);
                     }
                 });
                 if let Err(error) = result {
@@ -95,6 +107,25 @@ impl Monitor {
                 TrySendError::Disconnected(_) => io::Error::other("Device monitor is unavailable"),
             })
     }
+}
+
+fn watch_changes(monitor: &VolumeMonitor, dirty: &Arc<AtomicBool>) -> [glib::SignalHandlerId; 6] {
+    let mount_event = {
+        let dirty = Arc::clone(dirty);
+        move |_: &VolumeMonitor, _: &gio::Mount| dirty.store(true, Ordering::Release)
+    };
+    let volume_event = {
+        let dirty = Arc::clone(dirty);
+        move |_: &VolumeMonitor, _: &Volume| dirty.store(true, Ordering::Release)
+    };
+    [
+        monitor.connect_mount_added(mount_event.clone()),
+        monitor.connect_mount_changed(mount_event.clone()),
+        monitor.connect_mount_removed(mount_event),
+        monitor.connect_volume_added(volume_event.clone()),
+        monitor.connect_volume_changed(volume_event.clone()),
+        monitor.connect_volume_removed(volume_event),
+    ]
 }
 
 fn volume_id(volume: &Volume) -> Option<String> {

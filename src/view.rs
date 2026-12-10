@@ -1,10 +1,4 @@
-use std::{
-    fs,
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
-    time::SystemTime,
-};
+use std::{fs, os::unix::fs::MetadataExt};
 
 use ratatui::{
     Frame,
@@ -19,6 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     Browser, Entry, Tab,
     icon_font::{self, IconFont},
+    preview::Preview,
 };
 
 pub(crate) const TAB_WIDTH: u16 = 20;
@@ -439,93 +434,6 @@ fn draw_pane(
     }
 }
 
-type PreviewKey = (PathBuf, Option<SystemTime>, u64);
-
-#[derive(Default)]
-pub(crate) struct Preview {
-    key: Option<PreviewKey>,
-    text: Option<String>,
-    pending: Option<(PreviewKey, std::sync::mpsc::Receiver<Option<String>>)>,
-}
-
-impl Preview {
-    pub(crate) fn pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    pub(crate) fn poll(&mut self) -> bool {
-        let Some((key, receiver)) = &self.pending else {
-            return false;
-        };
-        let text = match receiver.try_recv() {
-            Ok(text) => text,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
-        };
-        self.key = Some(key.clone());
-        self.text = text;
-        self.pending = None;
-        true
-    }
-
-    fn text(&mut self, tab: &Tab, entry: &Entry) -> Option<&str> {
-        let metadata = entry
-            .metadata
-            .as_ref()
-            .filter(|metadata| metadata.is_file())?;
-        let key = (
-            tab.directory.join(&entry.name),
-            metadata.modified().ok(),
-            metadata.len(),
-        );
-        if self.key.as_ref() == Some(&key) {
-            return self.text.as_deref();
-        }
-        if self.pending.is_none() {
-            let path = key.0.clone();
-            let (sender, receiver) = std::sync::mpsc::channel();
-            if std::thread::Builder::new()
-                .name("text-preview".into())
-                .spawn(move || {
-                    let _ = sender.send(read_preview(&path));
-                })
-                .is_ok()
-            {
-                self.pending = Some((key, receiver));
-            }
-        }
-        None
-    }
-}
-
-fn read_preview(path: &std::path::Path) -> Option<String> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(2048).read_to_end(&mut bytes).ok()?;
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        Err(error) if error.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
-        }
-        Err(_) => return None,
-    };
-    if text.is_empty()
-        || text
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-    {
-        return None;
-    }
-    Some(text.replace('\t', "    "))
-}
-
 fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
     let mut lines = Vec::new();
     if let Some(entry) = tab
@@ -584,7 +492,13 @@ fn draw_info(frame: &mut Frame, area: Rect, tab: &Tab, preview: &mut Preview) {
         .cursor
         .selected()
         .and_then(|index| tab.entries.get(index))
-        .and_then(|entry| preview.text(tab, entry))
+        .and_then(|entry| {
+            let metadata = entry
+                .metadata
+                .as_ref()
+                .filter(|metadata| metadata.is_file())?;
+            preview.text(&tab.directory, &entry.name, metadata)
+        })
     {
         lines.push(Line::default());
         lines.push(Line::styled("Preview", Style::default().fg(ACCENT)));
