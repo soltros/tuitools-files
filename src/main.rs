@@ -60,6 +60,7 @@ impl Entry {
 struct Tab {
     directory: PathBuf,
     entries: Vec<Entry>,
+    listed_bytes: u64,
     cursor: ListState,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -83,6 +84,7 @@ impl Tab {
         let selected = (!entries.is_empty()).then_some(0);
         Self {
             directory,
+            listed_bytes: Self::listed_bytes(&entries),
             entries,
             cursor: ListState::default().with_selected(selected),
             selected: selected.into_iter().collect(),
@@ -101,6 +103,14 @@ impl Tab {
             shell: None,
             shell_visible: false,
         }
+    }
+
+    fn listed_bytes(entries: &[Entry]) -> u64 {
+        entries
+            .iter()
+            .filter(|entry| !entry.directory)
+            .filter_map(|entry| entry.metadata.as_ref().map(fs::Metadata::len))
+            .fold(0, u64::saturating_add)
     }
 
     fn select(&mut self, index: usize, modifiers: KeyModifiers) {
@@ -409,6 +419,7 @@ impl Browser {
         let cursor = preferred
             .and_then(|name| entries.iter().position(|entry| &entry.name == name))
             .or_else(|| (!entries.is_empty()).then_some(0));
+        tab.listed_bytes = Tab::listed_bytes(&entries);
         tab.entries = entries;
         tab.cursor = ListState::default().with_selected(cursor);
         tab.selected = cursor.into_iter().collect();
@@ -472,6 +483,7 @@ impl Browser {
         } else {
             tab.selected.iter().copied().filter_map(remap).collect()
         };
+        tab.listed_bytes = Tab::listed_bytes(&entries);
         tab.entries = entries;
         tab.cursor.select(cursor);
         tab.selected = selected;

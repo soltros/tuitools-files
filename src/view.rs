@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap},
 };
 use time::OffsetDateTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -22,16 +22,22 @@ use crate::{
 };
 
 pub(crate) const TAB_WIDTH: u16 = 20;
-const BACKGROUND: Color = Color::Rgb(52, 61, 84);
-const TOOLBAR: Color = Color::Rgb(57, 68, 93);
-const CHIP: Color = Color::Rgb(66, 80, 110);
-const ADDRESS: Color = Color::Rgb(38, 49, 73);
-const ADDRESS_FOCUS: Color = Color::Rgb(47, 65, 97);
-const BORDER: Color = Color::Rgb(70, 81, 109);
-const ACCENT: Color = Color::Rgb(109, 169, 235);
-const MUTED: Color = Color::Rgb(162, 177, 201);
-const TEXT: Color = Color::Rgb(223, 232, 247);
-const SELECTED: Color = Color::Rgb(76, 92, 125);
+const BACKGROUND: Color = Color::Rgb(26, 31, 43);
+const TOOLBAR: Color = Color::Rgb(26, 31, 43);
+const CHIP: Color = Color::Rgb(40, 48, 64);
+const ADDRESS: Color = Color::Rgb(37, 45, 61);
+const ADDRESS_FOCUS: Color = Color::Rgb(46, 57, 77);
+const BORDER: Color = Color::Rgb(48, 57, 73);
+const ACCENT: Color = Color::Rgb(116, 177, 237);
+const MUTED: Color = Color::Rgb(146, 159, 181);
+const TEXT: Color = Color::Rgb(214, 223, 239);
+const SELECTED: Color = Color::Rgb(42, 62, 79);
+
+const SIDEBAR: Color = Color::Rgb(22, 27, 36);
+const SELECTION_EDGE: Color = Color::Rgb(126, 190, 217);
+const DOCUMENT: Color = Color::Rgb(141, 199, 224);
+const CODE: Color = Color::Rgb(222, 137, 99);
+const GOLD: Color = Color::Rgb(231, 183, 109);
 
 pub(crate) fn visible_tabs(area: Rect) -> usize {
     usize::from(area.width / TAB_WIDTH).max(1)
@@ -109,7 +115,10 @@ fn size(entry: &Entry) -> String {
     let Some(metadata) = &entry.metadata else {
         return "—".into();
     };
-    let bytes = metadata.len();
+    byte_size(metadata.len())
+}
+
+fn byte_size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
@@ -159,7 +168,7 @@ fn permissions(metadata: &fs::Metadata) -> String {
 
 fn icon(entry: &Entry) -> (&'static str, Color) {
     if entry.directory {
-        return ("", ACCENT);
+        return ("󰉋", ACCENT);
     }
     if entry
         .metadata
@@ -178,13 +187,14 @@ fn icon(entry: &Entry) -> (&'static str, Color) {
         "mp4" | "mkv" | "webm" | "mov" => ("", Color::Magenta),
         "zip" | "tar" | "gz" | "xz" | "7z" | "zst" => ("", Color::Yellow),
         "pdf" => ("", Color::Red),
-        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "sh" | "json" | "toml" => ("", ACCENT),
-        "md" | "txt" | "log" => ("", Color::Reset),
+        "lock" => ("󰈡", GOLD),
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "sh" | "json" | "toml" => ("󰈔", CODE),
+        "md" | "txt" | "log" => ("󰈙", DOCUMENT),
         _ => ("", Color::Reset),
     }
 }
 
-pub(crate) const TILE_HEIGHT: usize = icon_font::ROWS + 2;
+pub(crate) const TILE_HEIGHT: usize = icon_font::ROWS + 4;
 fn tile_columns(area: Rect) -> usize {
     (usize::from(area.width) / 18).max(1)
 }
@@ -223,10 +233,13 @@ fn draw_tiles(
         let index = start + slot;
         let x = rows.x + (slot % columns * cell_width) as u16;
         let y = rows.y + (slot / columns * TILE_HEIGHT) as u16;
-        let area = Rect::new(
+        let mut area = Rect::new(
             x,
             y,
-            (cell_width as u16).min(rows.right() - x),
+            (cell_width as u16)
+                .saturating_sub(1)
+                .max(1)
+                .min(rows.right() - x),
             rows.bottom().saturating_sub(y).min(TILE_HEIGHT as u16 - 1),
         );
         let (glyph, color) = icon(entry);
@@ -237,6 +250,20 @@ fn draw_tiles(
         } else {
             BACKGROUND
         };
+        if area.width >= 10 && area.height >= 4 {
+            if selected || focused {
+                let outline = Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(if focused {
+                        SELECTION_EDGE
+                    } else {
+                        BORDER
+                    }))
+                    .style(Style::default().bg(background));
+                frame.render_widget(outline, area);
+            }
+            area = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
+        }
         let style = Style::default().fg(TEXT).bg(background);
         let color = if color == Color::Reset { MUTED } else { color };
         let mut lines = font
@@ -561,18 +588,29 @@ pub(crate) enum PlaceTarget {
 fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: &mut Areas) {
     use crate::listing::Location;
 
-    let block = panel("", Borders::RIGHT);
+    let block = panel("", Borders::RIGHT)
+        .style(Style::default().bg(SIDEBAR))
+        .padding(Padding::new(0, 0, 1, 0));
     areas.places = block.inner(sidebar);
     let tab = &browser.tabs[browser.active];
     let current = tab.location();
     let mut rows = Vec::new();
     let heading = |text| {
         (
-            ListItem::new(text).style(Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+            ListItem::new(text).style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
             None,
         )
     };
     let place = |label: &str, glyph, active, target| {
+        let icon_color = match label {
+            "Downloads" => Color::Rgb(125, 194, 172),
+            "Music" => CODE,
+            "Pictures" => GOLD,
+            "Videos" | "Browse Network" => Color::Rgb(168, 150, 216),
+            "Trash" => Color::Rgb(203, 124, 123),
+            "File System" => MUTED,
+            _ => ACCENT,
+        };
         let label = label.replace(char::is_control, "�");
         let marker = if active { '▸' } else { ' ' };
         let style = if active {
@@ -581,12 +619,17 @@ fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: 
             Style::default()
         };
         (
-            ListItem::new(format!("{marker} {glyph} {label}")).style(style),
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{marker} ")),
+                Span::styled(glyph, Style::default().fg(icon_color)),
+                Span::raw(format!(" {label}")),
+            ]))
+            .style(style),
             Some(target),
         )
     };
 
-    rows.push(heading(" Places"));
+    rows.push(heading(" PLACES"));
     let best = browser
         .places
         .iter()
@@ -623,7 +666,7 @@ fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: 
     }
     rows.push(place("Trash", "\u{f1f8}", tab.trash, PlaceTarget::Trash));
     if !browser.bookmarks.is_empty() {
-        rows.push(heading(" Bookmarks"));
+        rows.push(heading(" BOOKMARKS"));
         for bookmark in &browser.bookmarks {
             rows.push(place(
                 &bookmark.title,
@@ -633,7 +676,7 @@ fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: 
             ));
         }
     }
-    rows.push(heading(" Devices"));
+    rows.push(heading(" DEVICES"));
     rows.push(place(
         "File System",
         "\u{f0a0}",
@@ -672,7 +715,7 @@ fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: 
             ));
         }
     }
-    rows.push(heading(" Network"));
+    rows.push(heading(" NETWORK"));
     rows.push(place(
         "Browse Network",
         "\u{f0ac}",
@@ -770,14 +813,22 @@ fn from_right(area: &mut Rect, width: u16) -> Rect {
     Rect::new(area.right(), area.y, width, area.height)
 }
 
-fn toolbar_surface(frame: &mut Frame, area: Rect) -> Rect {
-    let inset = if area.width >= 14 { 1 } else { 0 };
-    let rail = Rect::new(area.x + inset, area.y, area.width - inset * 2, area.height);
-    pill_surface(frame, rail, TOOLBAR, BACKGROUND)
+fn rail_area(area: Rect) -> Rect {
+    area.inner(ratatui::layout::Margin {
+        horizontal: u16::from(area.width >= 14),
+        vertical: 0,
+    })
+}
+
+fn draw_divider(frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(area.width))).style(Style::default().fg(BORDER)),
+        area,
+    );
 }
 
 fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
-    let mut address = toolbar_surface(frame, area);
+    let mut address = rail_area(area);
     if let Some(input) = &browser.input {
         let text = format!(
             "{}: {}",
@@ -792,7 +843,11 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
     let utility = if tab.trash && address.width >= 20 {
         Some((14, "\u{f0e2} Restore"))
     } else if !tab.trash && tab.remote_uri.is_none() && address.width >= 12 {
-        Some((6, "\u{f002}"))
+        Some(if address.width >= 52 {
+            ((address.width / 4).clamp(14, 28), " Search…")
+        } else {
+            (5, "")
+        })
     } else {
         None
     };
@@ -806,15 +861,23 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
             areas.search_button = button;
         }
         frame.render_widget(
-            Paragraph::new(glyph)
-                .style(Style::default().fg(ACCENT).bg(CHIP))
-                .centered(),
+            Paragraph::new(if width > 6 {
+                format!(" {glyph}")
+            } else {
+                glyph.to_owned()
+            })
+            .style(Style::default().fg(MUTED).bg(CHIP))
+            .alignment(if width > 6 {
+                ratatui::layout::Alignment::Left
+            } else {
+                ratatui::layout::Alignment::Center
+            }),
             button,
         );
     }
     if address.width >= 23 {
         let navigation = Rect::new(address.x, address.y, 11, address.height);
-        let buttons = pill_surface(frame, navigation, CHIP, TOOLBAR);
+        let buttons = Rect::new(navigation.x + 1, navigation.y, 9, navigation.height);
         for (index, (glyph, enabled)) in [
             (
                 "\u{f060}",
@@ -832,17 +895,18 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
             let button = Rect::new(buttons.x + index as u16 * 3, buttons.y, 3, buttons.height);
             areas.navigation[index] = button;
             let style = Style::default()
-                .bg(CHIP)
+                .bg(TOOLBAR)
                 .fg(if enabled { TEXT } else { MUTED });
             frame.render_widget(Paragraph::new(glyph).style(style).centered(), button);
         }
         address.x += 12;
         address.width -= 12;
     }
-    areas.address = address;
     let path = display_path(tab);
     let text = if let Some(search) = &tab.search {
         format!("{path} · {}", search.query.replace(char::is_control, "�"))
+    } else if tab.remote_uri.is_none() && path.starts_with('/') {
+        format!("/{}", path[1..].replace('/', " / "))
     } else {
         path
     };
@@ -853,6 +917,12 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
     } else {
         "\u{f115}"
     };
+    if address.width >= 12 {
+        address.width = address
+            .width
+            .min((text.width() + 7).min(usize::from(u16::MAX)) as u16);
+    }
+    areas.address = address;
     draw_pill(frame, address, &text, glyph, false);
 }
 
@@ -878,9 +948,15 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut A
                 .fg(TEXT)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(MUTED)
+            Style::default().fg(TEXT)
         };
-        frame.render_widget(Paragraph::new(label).style(style).centered(), rect);
+        let mut letters = label.chars();
+        let initial = letters.next().unwrap_or_default().to_string();
+        let title = Line::from(vec![
+            Span::styled(initial, Style::default().add_modifier(Modifier::UNDERLINED)),
+            Span::raw(letters.as_str()),
+        ]);
+        frame.render_widget(Paragraph::new(title).style(style).centered(), rect);
         areas.menu_buttons.push((menu, rect));
         x += width;
     }
@@ -960,7 +1036,7 @@ fn draw_status(frame: &mut Frame, area: Rect, browser: &Browser) {
     if area.is_empty() {
         return;
     }
-    let mut rail = toolbar_surface(frame, area);
+    let mut rail = rail_area(area);
     let tab = &browser.tabs[browser.active];
     let activity = if let Some(job) = &tab.listing {
         let path = if tab.trash && matches!(job.action, crate::listing::Action::Trash) {
@@ -1014,25 +1090,42 @@ fn draw_status(frame: &mut Frame, area: Rect, browser: &Browser) {
     }
     let folders = tab.entries.partition_point(|entry| entry.directory);
     let files = tab.entries.len() - folders;
-    let count = format!(" {folders} folders  ·  {files} files ");
-    let selection = format!(" {} selected ", tab.selected.len());
-    let selection_width = selection.width() as u16 + 2;
-    if rail.width >= selection_width + 14 {
-        let badge = from_right(&mut rail, selection_width);
-        let inner = pill_surface(frame, badge, CHIP, TOOLBAR);
-        frame.render_widget(
-            Paragraph::new(selection).style(Style::default().fg(TEXT).bg(CHIP)),
-            inner,
-        );
-        rail.width -= 1;
-    }
-    let group_width = (count.width() as u16 + 2).min(rail.width);
-    let group = Rect::new(rail.x, rail.y, group_width, rail.height);
-    let inner = pill_surface(frame, group, ADDRESS, TOOLBAR);
-    frame.render_widget(
-        Paragraph::new(count).style(Style::default().fg(TEXT).bg(ADDRESS)),
-        inner,
+    let total = if tab.listed_bytes > 0 {
+        format!(" ({})", byte_size(tab.listed_bytes))
+    } else {
+        String::new()
+    };
+    let count = Line::from(vec![
+        Span::styled("  ", Style::default().fg(ACCENT)),
+        Span::raw(format!("{folders} folders · ")),
+        Span::styled(" ", Style::default().fg(MUTED)),
+        Span::raw(format!("{files} files{total}")),
+    ]);
+    let selected_name = if tab.selected.len() == 1 {
+        tab.selected
+            .first()
+            .and_then(|&index| tab.entries.get(index))
+            .map(display_name)
+    } else {
+        None
+    };
+    let selection = format!(
+        "  {} selected{} ",
+        tab.selected.len(),
+        selected_name.map_or_else(String::new, |name| format!(
+            " ({})",
+            field(&name, 24).trim_end()
+        )),
     );
+    let selection_width = selection.width() as u16;
+    if usize::from(rail.width) > usize::from(selection_width) + count.width() {
+        let badge = from_right(&mut rail, selection_width);
+        frame.render_widget(
+            Paragraph::new(selection).style(Style::default().fg(TEXT)),
+            badge,
+        );
+    }
+    frame.render_widget(Paragraph::new(count).style(Style::default().fg(TEXT)), rail);
 }
 
 pub(crate) fn draw(
@@ -1049,14 +1142,17 @@ pub(crate) fn draw(
     let [
         menu_bar,
         location,
+        header_divider,
         tabs,
         body,
         shell_area,
+        status_divider,
         status,
         shortcuts,
     ] = Layout::vertical([
         Constraint::Length(u16::from(frame.area().height >= 6)),
         Constraint::Length(1),
+        Constraint::Length(u16::from(frame.area().height >= 10)),
         Constraint::Length(u16::from(
             browser.tabs.len() > 1 && frame.area().height >= 7,
         )),
@@ -1066,6 +1162,7 @@ pub(crate) fn draw(
         } else {
             0
         }),
+        Constraint::Length(u16::from(frame.area().height >= 10)),
         Constraint::Length(1),
         Constraint::Length(u16::from(show_help && frame.area().height >= 7)),
     ])
@@ -1098,6 +1195,8 @@ pub(crate) fn draw(
     let active = browser.active;
     draw_menu_bar(frame, menu_bar, browser, &mut areas);
     draw_toolbar(frame, location, browser, &mut areas);
+    draw_divider(frame, header_divider);
+    draw_divider(frame, status_divider);
 
     let visible = visible_tabs(tabs);
     areas.first_tab = active.saturating_add(1).saturating_sub(visible);
@@ -1402,6 +1501,10 @@ mod tests {
             .unwrap();
         let tiles = areas.panes[0].unwrap().rows;
         assert!(browser.tabs[0].icons);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(tiles.x, tiles.y)].symbol(), "╭");
+        assert_eq!(buffer[(tiles.x, tiles.y)].fg, SELECTION_EDGE);
+        assert!(areas.panes[1].is_none());
 
         browser.tabs[0].icons = false;
         terminal
@@ -1525,11 +1628,16 @@ mod tests {
         {
             assert_eq!(cell[(button.x + 1, button.y)].symbol(), glyph);
         }
-        assert!(!areas.search_button.is_empty());
+        assert!(areas.search_button.width >= 14);
+        let search: String = (areas.search_button.x..areas.search_button.right())
+            .map(|x| cell[(x, areas.search_button.y)].symbol())
+            .collect();
+        assert!(search.contains("Search…"));
+        assert_eq!(areas.menu_buttons.len(), 6);
         assert!(areas.menu_items.is_empty());
         assert_eq!(cell[(0, 0)].bg, BACKGROUND);
         assert_eq!(cell[(77, 23)].bg, BACKGROUND);
-        assert_eq!(cell[(1, 23)].symbol(), "\u{e0b6}");
+        assert_eq!(cell[(1, 22)].symbol(), "─");
 
         let up = areas.navigation[1];
         browser
@@ -1548,5 +1656,27 @@ mod tests {
             browser.tabs[0].directory,
             root.path().canonicalize().unwrap()
         );
+
+        terminal.backend_mut().resize(42, 16);
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        let search = areas.search_button;
+        assert!(!search.is_empty() && search.width < 8);
+        browser
+            .mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: search.x,
+                    row: search.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &areas,
+            )
+            .unwrap();
+        assert!(matches!(
+            browser.input.as_ref().map(|input| &input.action),
+            Some(crate::InputAction::Search)
+        ));
     }
 }
