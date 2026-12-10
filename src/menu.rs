@@ -170,6 +170,7 @@ const LOCAL_FOLDER: &[Item] = &[
 ];
 
 const REMOTE_FOLDER: &[Item] = &[
+    key("New folder", "F7", F(7), NONE),
     item("New empty file…", "", Command::NewFile),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
     key("Refresh", "F5", F(5), NONE),

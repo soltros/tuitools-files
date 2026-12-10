@@ -28,6 +28,7 @@ pub(crate) enum Mode {
     Restore,
     EmptyTrash,
     CreateFile,
+    CreateFolder,
 }
 
 impl Mode {
@@ -39,6 +40,7 @@ impl Mode {
             Self::Restore => "Restore",
             Self::EmptyTrash => "Empty Trash",
             Self::CreateFile => "Create file",
+            Self::CreateFolder => "Create folder",
         }
     }
 }
@@ -109,6 +111,21 @@ impl Transfer {
                 .close(gio::Cancellable::NONE)
                 .map_err(io::Error::other)
         })
+    }
+
+    pub(crate) fn create_folder(directory: &str, name: &str) -> io::Result<Self> {
+        use gio::prelude::*;
+
+        let uri = gio::File::for_uri(directory).child(name).uri().to_string();
+        Self::start(
+            Mode::CreateFolder,
+            vec![Location::Remote(uri.clone())],
+            move |_| {
+                gio::File::for_uri(&uri)
+                    .make_directory(gio::Cancellable::NONE)
+                    .map_err(io::Error::other)
+            },
+        )
     }
 
     pub(crate) fn empty_trash() -> io::Result<Self> {

@@ -32,7 +32,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Click a menu or press F10 | Open the menu bar. Use arrows and Enter to choose an action |
 | F9 or View → Toggle Info | Toggle the Info sidebar |
 | F2 | Rename the selected item |
-| F7 or Ctrl+Shift+N | Create a folder |
+| F7 or Ctrl+Shift+N | Create a folder locally or on a writable GVfs share |
 | File → New empty file, or right-click empty space in a folder | Create an empty file |
 | Delete | Move the selection to the desktop Trash using `gio` |
 | Click a device under Devices | Open a mounted volume or mount an available one |

@@ -982,7 +982,13 @@ impl Browser {
             | InputAction::SelectPattern => {
                 unreachable!()
             }
-            InputAction::NewFolder => fs::create_dir(tab.directory.join(name))?,
+            InputAction::NewFolder => {
+                if let Some(uri) = &tab.remote_uri {
+                    self.transfer = Some(Transfer::create_folder(uri, name)?);
+                    return Ok(());
+                }
+                fs::create_dir(tab.directory.join(name))?;
+            }
             InputAction::NewFile => {
                 if let Some(uri) = &tab.remote_uri {
                     self.transfer = Some(Transfer::create_file(uri, name)?);
@@ -1587,12 +1593,10 @@ impl Browser {
             return Ok(false);
         }
         if self.tabs[self.active].remote_uri.is_some()
-            && (matches!(
+            && matches!(
                 (key.code, key.modifiers),
-                (KeyCode::F(2) | KeyCode::F(7) | KeyCode::Delete, _)
-                    | (KeyCode::Char('f'), KeyModifiers::CONTROL)
-            ) || (matches!(key.code, KeyCode::Char('n' | 'N'))
-                && key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT))
+                (KeyCode::F(2) | KeyCode::Delete, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
+            )
         {
             self.status = Some("This action currently needs a local folder".into());
             return Ok(false);
