@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap},
 };
 use time::OffsetDateTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -23,9 +23,10 @@ use crate::{
 
 pub(crate) const TAB_WIDTH: u16 = 20;
 const BACKGROUND: Color = Color::Rgb(52, 61, 84);
-const TOOLBAR: Color = Color::Rgb(58, 68, 92);
-const ADDRESS: Color = Color::Rgb(72, 86, 117);
-const ADDRESS_FOCUS: Color = Color::Rgb(71, 96, 137);
+const TOOLBAR: Color = Color::Rgb(57, 68, 93);
+const CHIP: Color = Color::Rgb(66, 80, 110);
+const ADDRESS: Color = Color::Rgb(38, 49, 73);
+const ADDRESS_FOCUS: Color = Color::Rgb(47, 65, 97);
 const BORDER: Color = Color::Rgb(70, 81, 109);
 const ACCENT: Color = Color::Rgb(109, 169, 235);
 const MUTED: Color = Color::Rgb(162, 177, 201);
@@ -47,6 +48,9 @@ pub(crate) struct Pane {
 pub(crate) struct Areas {
     pub location: Rect,
     pub address: Rect,
+    pub menu_buttons: Vec<(crate::menu::Menu, Rect)>,
+    pub menu_items: Rect,
+    pub menu_first: usize,
     pub disclosure: Rect,
     pub navigation: [Rect; 4],
     pub split_button: Rect,
@@ -690,26 +694,35 @@ fn draw_sidebar(frame: &mut Frame, sidebar: Rect, browser: &mut Browser, areas: 
     frame.render_widget(List::new(items).block(block), sidebar);
 }
 
+fn pill_surface(frame: &mut Frame, area: Rect, fill: Color, surround: Color) -> Rect {
+    let mut inner = area;
+    if area.width >= 4 && !area.is_empty() {
+        let edge = Style::default().fg(fill).bg(surround);
+        let left = Rect::new(area.x, area.y, 1, area.height);
+        let right = Rect::new(area.right() - 1, area.y, 1, area.height);
+        frame.render_widget(Paragraph::new("\u{e0b6}").style(edge), left);
+        frame.render_widget(Paragraph::new("\u{e0b4}").style(edge), right);
+        inner.x += 1;
+        inner.width -= 2;
+    }
+    frame.render_widget(
+        Block::new().style(Style::default().fg(TEXT).bg(fill)),
+        inner,
+    );
+    inner
+}
+
 fn draw_pill(frame: &mut Frame, area: Rect, text: &str, glyph: &str, editing: bool) {
     if area.is_empty() {
         return;
     }
     let fill = if editing { ADDRESS_FOCUS } else { ADDRESS };
     let style = Style::default().fg(TEXT).bg(fill);
-    let mut inner = area;
-    if area.width >= 5 {
-        let [left, content, right] = Layout::horizontal([
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-        let edge = Style::default().fg(fill).bg(TOOLBAR);
-        frame.render_widget(Paragraph::new("\u{e0b6}").style(edge), left);
-        frame.render_widget(Paragraph::new("\u{e0b4}").style(edge), right);
-        inner = content;
+    let mut inner = pill_surface(frame, area, fill, TOOLBAR);
+    if inner.width >= 12 {
+        inner.x += 1;
+        inner.width -= 2;
     }
-    frame.render_widget(Block::new().style(style), inner);
     if !glyph.is_empty() && inner.width >= 6 {
         frame.render_widget(
             Paragraph::new(format!(" {glyph} ")).style(style.fg(ACCENT)),
@@ -760,12 +773,9 @@ fn from_right(area: &mut Rect, width: u16) -> Rect {
 }
 
 fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
-    frame.render_widget(Block::new().style(Style::default().bg(TOOLBAR)), area);
-    let mut address = area;
-    if area.width > 2 {
-        address.x += 1;
-        address.width -= 2;
-    }
+    let inset = if area.width >= 14 { 1 } else { 0 };
+    let rail = Rect::new(area.x + inset, area.y, area.width - inset * 2, area.height);
+    let mut address = pill_surface(frame, rail, TOOLBAR, BACKGROUND);
     if let Some(input) = &browser.input {
         let text = format!(
             "{}: {}",
@@ -777,27 +787,36 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         return;
     }
     let tab = &browser.tabs[browser.active];
-    if address.width >= 16 {
-        if tab.trash {
-            areas.restore_button = from_right(&mut address, 12);
+    if address.width >= 9 {
+        let utility_width = if tab.trash && address.width >= 25 {
+            18
+        } else if !tab.trash && tab.remote_uri.is_none() && address.width >= 16 {
+            10
+        } else {
+            6
+        };
+        let utility = from_right(&mut address, utility_width);
+        if address.width >= 4 {
+            address.width -= 1;
+        }
+        let mut buttons = pill_surface(frame, utility, CHIP, TOOLBAR);
+        let button_style = Style::default().fg(ACCENT).bg(CHIP);
+        if utility_width == 18 {
+            areas.restore_button = from_right(&mut buttons, 12);
             frame.render_widget(
                 Paragraph::new("\u{f0e2} Restore")
-                    .style(Style::default().fg(ACCENT))
+                    .style(button_style)
                     .centered(),
                 areas.restore_button,
             );
-        } else if tab.remote_uri.is_none() {
-            areas.search_button = from_right(&mut address, 4);
+        } else if utility_width == 10 {
+            areas.search_button = from_right(&mut buttons, 4);
             frame.render_widget(
-                Paragraph::new("\u{f002}")
-                    .style(Style::default().fg(ACCENT))
-                    .centered(),
+                Paragraph::new("\u{f002}").style(button_style).centered(),
                 areas.search_button,
             );
         }
-    }
-    if address.width >= 8 {
-        areas.disclosure = from_right(&mut address, 4);
+        areas.disclosure = buttons;
         let (glyph, color) = if browser.show_view_controls {
             ("⌄", ACCENT)
         } else {
@@ -805,12 +824,14 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         };
         frame.render_widget(
             Paragraph::new(glyph)
-                .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
+                .style(button_style.fg(color).add_modifier(Modifier::BOLD))
                 .centered(),
-            areas.disclosure,
+            buttons,
         );
     }
-    if address.width >= 29 {
+    if address.width >= 30 {
+        let navigation = Rect::new(address.x, address.y, 14, address.height);
+        let buttons = pill_surface(frame, navigation, CHIP, TOOLBAR);
         for (index, (glyph, enabled)) in [
             (
                 "\u{f060}",
@@ -826,16 +847,15 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         .into_iter()
         .enumerate()
         {
-            let button = Rect::new(address.x + index as u16 * 4, address.y, 4, address.height);
+            let button = Rect::new(buttons.x + index as u16 * 3, buttons.y, 3, buttons.height);
             areas.navigation[index] = button;
-            let style = Style::default().fg(if enabled { TEXT } else { MUTED });
+            let style = Style::default()
+                .bg(CHIP)
+                .fg(if enabled { TEXT } else { MUTED });
             frame.render_widget(Paragraph::new(glyph).style(style).centered(), button);
         }
-        address.x += 16;
-        address.width -= 16;
-    }
-    if address.width >= 4 {
-        address.width -= 1;
+        address.x += 15;
+        address.width -= 15;
     }
     areas.address = address;
     let path = display_path(tab);
@@ -858,10 +878,17 @@ fn draw_view_controls(frame: &mut Frame, area: Rect, browser: &Browser, areas: &
     if area.is_empty() {
         return;
     }
-    frame.render_widget(Block::new().style(Style::default().bg(TOOLBAR)), area);
     let tab = &browser.tabs[browser.active];
-    let mut area = area;
-    let show_terminal = !tab.trash && tab.remote_uri.is_none() && area.width >= 46;
+    let show_terminal = !tab.trash && tab.remote_uri.is_none() && area.width >= 50;
+    let group_width = if show_terminal { 48 } else { 35 }.min(area.width);
+    let margin = u16::from(group_width < area.width);
+    let group = Rect::new(
+        area.right() - group_width - margin,
+        area.y,
+        group_width,
+        area.height,
+    );
+    let mut area = pill_surface(frame, group, CHIP, BACKGROUND);
     if show_terminal {
         areas.shell_button = from_right(&mut area, 13);
     }
@@ -889,9 +916,9 @@ fn draw_view_controls(frame: &mut Frame, area: Rect, browser: &Browser, areas: &
         ),
     ] {
         let style = if active {
-            Style::default().fg(ACCENT).bg(ADDRESS)
+            Style::default().fg(ACCENT).bg(ADDRESS_FOCUS)
         } else {
-            Style::default().fg(TEXT)
+            Style::default().fg(TEXT).bg(CHIP)
         };
         let label = if compact {
             label.split_once(' ').map_or(label, |(glyph, _)| glyph)
@@ -900,6 +927,103 @@ fn draw_view_controls(frame: &mut Frame, area: Rect, browser: &Browser, areas: &
         };
         frame.render_widget(Paragraph::new(label).style(style).centered(), button);
     }
+}
+
+fn draw_menu_bar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
+    if area.is_empty() {
+        return;
+    }
+    frame.render_widget(Block::new().style(Style::default().bg(BACKGROUND)), area);
+    let mut x = area.x.saturating_add(1);
+    for (menu, label) in crate::menu::BAR {
+        let width = (label.len() + 2) as u16;
+        if x.saturating_add(width) > area.right() {
+            break;
+        }
+        let rect = Rect::new(x, area.y, width, area.height);
+        let active = browser.menu.as_ref().is_some_and(|open| {
+            open.menu == menu
+                || (open.menu == crate::menu::Menu::Shortcuts && menu == crate::menu::Menu::Help)
+        });
+        let style = if active {
+            Style::default()
+                .bg(ADDRESS)
+                .fg(TEXT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        frame.render_widget(Paragraph::new(label).style(style).centered(), rect);
+        areas.menu_buttons.push((menu, rect));
+        x += width;
+    }
+}
+
+fn draw_menu(frame: &mut Frame, bar: Rect, open: &crate::menu::Open, areas: &mut Areas) -> Rect {
+    if bar.is_empty() {
+        return Rect::default();
+    }
+    let screen = frame.area();
+    let anchor = if open.menu == crate::menu::Menu::Shortcuts {
+        crate::menu::Menu::Help
+    } else {
+        open.menu
+    };
+    let x = areas
+        .menu_buttons
+        .iter()
+        .find(|(menu, _)| *menu == anchor)
+        .map_or(bar.x, |(_, rect)| rect.x);
+    let items = open.menu.items();
+    let width = items
+        .iter()
+        .map(|item| item.label.width() + item.shortcut.width() + 7)
+        .max()
+        .unwrap_or(20)
+        .min(usize::from(screen.width)) as u16;
+    let height = (items.len() as u16 + 2).min(screen.bottom().saturating_sub(bar.bottom()));
+    let popup = Rect::new(
+        x.min(screen.right().saturating_sub(width)),
+        bar.bottom(),
+        width,
+        height,
+    );
+    if popup.is_empty() {
+        return popup;
+    }
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .style(Style::default().bg(TOOLBAR).fg(TEXT))
+        .border_style(Style::default().fg(ACCENT));
+    let inner = block.inner(popup);
+    areas.menu_items = inner;
+    let visible = usize::from(inner.height);
+    areas.menu_first = (open.selection + 1).saturating_sub(visible);
+    let labels = items
+        .iter()
+        .enumerate()
+        .skip(areas.menu_first)
+        .take(visible)
+        .map(|(index, item)| {
+            let width = usize::from(inner.width);
+            let shortcut = item.shortcut;
+            let shortcut_width = shortcut.width();
+            let label_width = width.saturating_sub(shortcut_width + 3);
+            let text = if label_width >= 5 && !shortcut.is_empty() {
+                format!(" {} {shortcut} ", field(item.label, label_width))
+            } else {
+                format!(" {}", item.label)
+            };
+            let style =
+                if index == open.selection && !matches!(item.command, crate::menu::Command::Text) {
+                    Style::default().fg(Color::Black).bg(ACCENT)
+                } else {
+                    Style::default().fg(TEXT).bg(TOOLBAR)
+                };
+            ListItem::new(text).style(style)
+        });
+    frame.render_widget(List::new(labels).block(block), popup);
+    popup
 }
 
 pub(crate) fn draw(
@@ -914,6 +1038,7 @@ pub(crate) fn draw(
     let show_help = browser.input.is_some();
     let show_shell = browser.tabs[browser.active].shell_visible && frame.area().height >= 9;
     let [
+        menu_bar,
         location,
         controls,
         tabs,
@@ -922,6 +1047,7 @@ pub(crate) fn draw(
         status,
         shortcuts,
     ] = Layout::vertical([
+        Constraint::Length(u16::from(frame.area().height >= 6)),
         Constraint::Length(1),
         Constraint::Length(u16::from(
             browser.show_view_controls && browser.input.is_none() && frame.area().height >= 5,
@@ -965,6 +1091,7 @@ pub(crate) fn draw(
         ..Areas::default()
     };
     let active = browser.active;
+    draw_menu_bar(frame, menu_bar, browser, &mut areas);
     draw_toolbar(frame, location, browser, &mut areas);
     draw_view_controls(frame, controls, browser, &mut areas);
 
@@ -1031,7 +1158,7 @@ pub(crate) fn draw(
             active,
             true,
             false,
-            font,
+            font.as_deref_mut(),
         ));
     }
 
@@ -1136,6 +1263,12 @@ pub(crate) fn draw(
         })
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(Line::from(hints)), shortcuts);
+    if let Some(open) = &browser.menu {
+        let popup = draw_menu(frame, menu_bar, open, &mut areas);
+        if let Some(font) = font {
+            font.exclude(popup);
+        }
+    }
     areas
 }
 
@@ -1303,5 +1436,39 @@ mod tests {
             .unwrap();
         assert!(areas.info_button.is_empty());
         assert_eq!(areas.address, address);
+    }
+    #[test]
+    fn menu_items_use_the_same_actions_as_keyboard_shortcuts() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut browser = Browser::new(directory.path().to_owned()).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        let mut terminal = Terminal::new(TestBackend::new(86, 26)).unwrap();
+        let mut areas = Areas::default();
+
+        browser
+            .key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE))
+            .unwrap();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        assert_eq!(areas.menu_buttons.len(), 6);
+        assert!(!areas.menu_items.is_empty());
+        assert!(areas.view_button.is_empty());
+        let new_folder = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: areas.menu_items.x + 1,
+            row: areas.menu_items.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!browser.mouse(new_folder, &areas).unwrap());
+        assert!(browser.menu.is_none());
+        assert!(matches!(
+            browser.input.as_ref().map(|input| &input.action),
+            Some(crate::InputAction::NewFolder)
+        ));
     }
 }

@@ -80,6 +80,14 @@ impl Graphics {
         self.next.insert((area.x, area.y), (id, area.height));
     }
 
+    pub(crate) fn exclude(&mut self, area: Rect) {
+        self.next.retain(|&(x, y), &mut (_, height)| {
+            Rect::new(x, y, COLUMNS, height)
+                .intersection(area)
+                .is_empty()
+        });
+    }
+
     pub(crate) fn finish_frame(&mut self) -> io::Result<()> {
         if self.previous == self.next && self.uploads.is_empty() && !self.resize {
             return Ok(());

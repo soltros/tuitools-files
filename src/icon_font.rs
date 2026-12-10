@@ -94,6 +94,15 @@ impl IconFont {
         Ok(())
     }
 
+    pub(crate) fn exclude(&mut self, area: Rect) {
+        if let Some(kitty) = &mut self.kitty {
+            kitty.exclude(area);
+        } else {
+            self.images
+                .retain(|image| image.area.intersection(area).is_empty());
+        }
+    }
+
     pub(crate) fn finish_frame(&mut self) -> std::io::Result<()> {
         if let Some(kitty) = &mut self.kitty {
             kitty.finish_frame()

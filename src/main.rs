@@ -198,6 +198,7 @@ struct Browser {
     split: Option<Split>,
     show_info: bool,
     show_view_controls: bool,
+    menu: Option<menu::Open>,
     shell_focused: bool,
     preview: view::Preview,
     clipboard: Option<Clipboard>,
@@ -249,6 +250,7 @@ impl Browser {
             split: None,
             show_info: false,
             show_view_controls: false,
+            menu: None,
             shell_focused: false,
             preview: view::Preview::default(),
             clipboard: None,
@@ -1173,6 +1175,37 @@ impl Browser {
         }
     }
 
+    fn menu_command(&mut self, command: menu::Command) -> io::Result<bool> {
+        if matches!(command, menu::Command::Text) {
+            return Ok(false);
+        }
+        self.menu = None;
+        match command {
+            menu::Command::Key(code, modifiers) => return self.key(KeyEvent::new(code, modifiers)),
+            menu::Command::Home => {
+                if let Some(home) = env::home_dir() {
+                    self.navigate(home)?;
+                }
+            }
+            menu::Command::Network => self.visit_place(&view::PlaceTarget::Location(
+                Location::Remote("network:///".into()),
+            ))?,
+            menu::Command::Trash => self.open_trash()?,
+            menu::Command::Shortcuts => self.menu = Some(menu::Open::new(menu::Menu::Shortcuts)),
+            menu::Command::Text => {}
+        }
+        Ok(false)
+    }
+
+    fn toggle_menu(&mut self, selection: menu::Menu) {
+        let same = self
+            .menu
+            .as_ref()
+            .is_some_and(|open| open.menu == selection);
+        self.menu = (!same).then(|| menu::Open::new(selection));
+        self.shell_focused = false;
+    }
+
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
         if let Some(input) = &mut self.input {
             match (key.code, key.modifiers) {
@@ -1205,6 +1238,26 @@ impl Browser {
                 self.tabs[self.active].mount_prompt = None;
             }
             return Ok(false);
+        }
+
+        if let Some(open) = &mut self.menu {
+            if matches!(key.code, KeyCode::Esc | KeyCode::F(10)) {
+                self.menu = None;
+            } else if let Some(command) = open.key(key) {
+                return self.menu_command(command);
+            }
+            return Ok(false);
+        }
+        if !self.shell_focused {
+            let requested = match (key.code, key.modifiers) {
+                (KeyCode::F(10), KeyModifiers::NONE) => Some(menu::Menu::File),
+                (KeyCode::Char(ch), KeyModifiers::ALT) if ch != 'e' => menu::Menu::from_letter(ch),
+                _ => None,
+            };
+            if let Some(requested) = requested {
+                self.toggle_menu(requested);
+                return Ok(false);
+            }
         }
 
         if key.code == KeyCode::F(4) && key.modifiers.is_empty() {
@@ -1387,12 +1440,35 @@ impl Browser {
         Ok(false)
     }
 
-    fn mouse(&mut self, mouse: MouseEvent, areas: &Areas) -> io::Result<()> {
+    fn mouse(&mut self, mouse: MouseEvent, areas: &Areas) -> io::Result<bool> {
         if self.input.is_some() || self.tabs[self.active].mount_prompt.is_some() {
-            return Ok(());
+            return Ok(false);
         }
 
         let point = Position::new(mouse.column, mouse.row);
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some((menu, _)) = areas
+                .menu_buttons
+                .iter()
+                .find(|(_, area)| area.contains(point))
+            {
+                self.toggle_menu(*menu);
+                return Ok(false);
+            }
+            if let Some(open) = &self.menu {
+                if areas.menu_items.contains(point) {
+                    let row = areas.menu_first + usize::from(point.y - areas.menu_items.y);
+                    if let Some(item) = open.menu.items().get(row) {
+                        return self.menu_command(item.command);
+                    }
+                } else {
+                    self.menu = None;
+                }
+                return Ok(false);
+            }
+        } else if self.menu.is_some() {
+            return Ok(false);
+        }
         if areas.shell.contains(point) {
             if let Some(shell) = &self.tabs[self.active].shell {
                 match mouse.kind {
@@ -1402,7 +1478,7 @@ impl Browser {
                     _ => {}
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.shell_focused = false;
@@ -1506,7 +1582,7 @@ impl Browser {
                     if column >= tab.tile_columns
                         || row / view::TILE_HEIGHT >= view::tile_rows(files)
                     {
-                        return Ok(());
+                        return Ok(false);
                     }
                     (tab.tile_offset + row / view::TILE_HEIGHT) * tab.tile_columns + column
                 } else {
@@ -1553,7 +1629,7 @@ impl Browser {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1562,6 +1638,7 @@ mod devices;
 mod icon_font;
 mod kitty_graphics;
 mod listing;
+mod menu;
 mod mount;
 mod remote;
 mod remote_transfer;
@@ -1652,7 +1729,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
                     MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
                 ) =>
             {
-                browser.mouse(mouse, &areas).map(|()| false)
+                browser.mouse(mouse, &areas)
             }
             Event::Paste(text) => browser.paste_text(&text).map(|()| false),
             Event::Resize(_, _) => Ok(false),
