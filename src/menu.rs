@@ -152,6 +152,7 @@ const REMOTE_ITEM: &[Item] = &[
 
 const TRASHED_ITEM: &[Item] = &[
     key("Restore", "R", Char('r'), NONE),
+    key("Empty Trash…", "E", Char('e'), NONE),
     item("Show Info", "", Command::ShowInfo),
 ];
 
@@ -167,7 +168,10 @@ const REMOTE_FOLDER: &[Item] = &[
     key("Refresh", "F5", F(5), NONE),
 ];
 
-const TRASH_FOLDER: &[Item] = &[key("Refresh", "F5", F(5), NONE)];
+const TRASH_FOLDER: &[Item] = &[
+    key("Empty Trash…", "E", Char('e'), NONE),
+    key("Refresh", "F5", F(5), NONE),
+];
 
 impl Menu {
     pub(crate) fn from_letter(ch: char) -> Option<Self> {

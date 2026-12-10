@@ -38,6 +38,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Click Browse Network or enter a GVfs URI | Open available network locations and shares |
 | Click Trash or enter `trash:///` | Browse the desktop Trash in a tab |
 | R or click Restore in Trash | Restore the selection to its original location |
+| E or click Empty Trash in Trash | Permanently delete all trashed items after confirmation |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, and paste across tabs or panes, including accessible GVfs shares |
 | Esc during a transfer | Stop after the current item finishes |
 | Mouse wheel | Move through the listing |

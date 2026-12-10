@@ -64,6 +64,9 @@ pub(crate) struct Areas {
     pub navigation: [Rect; 3],
     pub search_button: Rect,
     pub restore_button: Rect,
+    pub empty_trash_button: Rect,
+    pub empty_trash_confirm: Rect,
+    pub empty_trash_cancel: Rect,
     pub shell: Rect,
     pub tabs: Rect,
     pub first_tab: usize,
@@ -957,6 +960,18 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         return;
     }
     let tab = &browser.tabs[browser.active];
+    if tab.trash && address.width >= 26 {
+        let control = from_right(&mut address, 15);
+        address.width -= 1;
+        areas.empty_trash_button = control;
+        let inner = pill_surface(frame, control, CHIP, TOOLBAR);
+        frame.render_widget(
+            Paragraph::new(" Empty Trash")
+                .style(Style::default().fg(TEXT))
+                .centered(),
+            inner,
+        );
+    }
     let utility = if tab.trash && address.width >= 20 {
         Some((14, "\u{f0e2} Restore"))
     } else if !tab.trash && tab.remote_uri.is_none() && address.width >= 12 {
@@ -1176,7 +1191,7 @@ fn draw_status(frame: &mut Frame, area: Rect, browser: &Browser) {
         Some(format!("Loading {path}  ·  Esc to cancel"))
     } else if tab.trash {
         Some(format!(
-            "{} in Trash  ·  {} selected  ·  R Restore",
+            "{} in Trash  ·  {} selected  ·  R Restore  ·  E Empty Trash",
             tab.entries.len(),
             tab.selected.len()
         ))
@@ -1255,6 +1270,49 @@ fn draw_status(frame: &mut Frame, area: Rect, browser: &Browser) {
         );
     }
     frame.render_widget(Paragraph::new(count).style(Style::default().fg(TEXT)), rail);
+}
+
+fn draw_empty_trash_confirmation(frame: &mut Frame, areas: &mut Areas) -> Rect {
+    let screen = frame.area();
+    let width = screen.width.min(49);
+    let height = screen.height.min(6);
+    let popup = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let block = panel(" Empty Trash? ", Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(Style::default().fg(TEXT).bg(TOOLBAR));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let [message, buttons] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    frame.render_widget(
+        Paragraph::new("Permanently delete everything in Trash?")
+            .centered()
+            .wrap(Wrap { trim: true }),
+        message,
+    );
+    let [cancel, confirm] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(buttons);
+    areas.empty_trash_cancel = cancel;
+    areas.empty_trash_confirm = confirm;
+    frame.render_widget(
+        Paragraph::new("Cancel (Esc)")
+            .centered()
+            .style(Style::default().bg(CHIP)),
+        cancel,
+    );
+    frame.render_widget(
+        Paragraph::new("Empty Trash (Y)")
+            .centered()
+            .style(Style::default().fg(Color::Rgb(239, 151, 143))),
+        confirm,
+    );
+    popup
 }
 
 pub(crate) fn draw(
@@ -1454,6 +1512,13 @@ pub(crate) fn draw(
         })
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(Line::from(hints)), shortcuts);
+    if browser.confirm_empty_trash {
+        let popup = draw_empty_trash_confirmation(frame, &mut areas);
+        if let Some(font) = font.as_mut() {
+            font.exclude(popup);
+        }
+    }
+
     if let Some(open) = &browser.menu {
         let popup = draw_menu(frame, menu_bar, open, &mut areas);
         if let Some(font) = font {
@@ -1735,6 +1800,55 @@ mod tests {
         assert!(browser.menu.is_none());
         assert_eq!(browser.clipboard.as_ref().unwrap().paths.len(), 2);
     }
+    #[test]
+    fn empty_trash_button_requires_confirmation_and_allows_cancelling() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("fixture"), "").unwrap();
+        let mut browser = Browser::new(root.path().to_owned()).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        browser.tabs[0].trash = true;
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut areas = Areas::default();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        let click = |area: Rect| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!areas.empty_trash_button.is_empty());
+        browser
+            .mouse(click(areas.empty_trash_button), &areas)
+            .unwrap();
+        assert!(browser.confirm_empty_trash);
+        assert!(browser.transfer.is_none());
+
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+        assert!(!areas.empty_trash_confirm.is_empty());
+        browser
+            .mouse(click(areas.empty_trash_cancel), &areas)
+            .unwrap();
+        assert!(!browser.confirm_empty_trash);
+        browser
+            .key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(browser.confirm_empty_trash);
+        browser
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(!browser.confirm_empty_trash);
+        assert!(browser.transfer.is_none());
+        assert!(root.path().join("fixture").is_file());
+    }
+
     #[test]
     fn clicking_a_unicode_breadcrumb_jumps_to_the_ancestor() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

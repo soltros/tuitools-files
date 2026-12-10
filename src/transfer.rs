@@ -26,6 +26,7 @@ pub(crate) enum Mode {
     Move,
     Trash,
     Restore,
+    EmptyTrash,
 }
 
 impl Mode {
@@ -35,6 +36,7 @@ impl Mode {
             Self::Move => "Move",
             Self::Trash => "Trash",
             Self::Restore => "Restore",
+            Self::EmptyTrash => "Empty Trash",
         }
     }
 }
@@ -92,6 +94,14 @@ impl Transfer {
         })
     }
 
+    pub(crate) fn empty_trash() -> io::Result<Self> {
+        Self::start(
+            Mode::EmptyTrash,
+            vec![Location::Remote("trash:///".into())],
+            |_| check_output(Command::new("gio").args(["trash", "--empty"])),
+        )
+    }
+
     fn start(
         mode: Mode,
         paths: Vec<Location>,
@@ -136,6 +146,9 @@ impl Transfer {
     }
 
     pub(crate) fn progress(&self) -> String {
+        if self.mode == Mode::EmptyTrash {
+            return "Emptying Trash…".into();
+        }
         let state = if self.cancel.load(Ordering::Relaxed) {
             " · Stopping after current item"
         } else {
@@ -175,6 +188,9 @@ impl Transfer {
                     });
                 }
                 Ok(Update::Finished) => {
+                    if self.mode == Mode::EmptyTrash && self.succeeded == 1 {
+                        return Some("Trash emptied".into());
+                    }
                     let remaining = self.total - self.succeeded - self.failed;
                     let mut result = format!("{} · {} completed", self.mode.verb(), self.succeeded);
                     if self.failed > 0 {

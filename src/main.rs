@@ -214,6 +214,7 @@ struct Browser {
     preview: view::Preview,
     clipboard: Option<Clipboard>,
     transfer: Option<Transfer>,
+    confirm_empty_trash: bool,
     places: Vec<(&'static str, PathBuf)>,
     bookmarks: Vec<bookmarks::Bookmark>,
     sidebar_offset: usize,
@@ -281,6 +282,7 @@ impl Browser {
             preview: view::Preview::default(),
             clipboard: None,
             transfer: None,
+            confirm_empty_trash: false,
             places,
             bookmarks,
             sidebar_offset: 0,
@@ -338,6 +340,24 @@ impl Browser {
         )?);
         self.tabs.push(tab);
         self.switch_tab(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    fn request_empty_trash(&mut self) {
+        let tab = &self.tabs[self.active];
+        if tab.trash && tab.listing.is_none() && self.transfer.is_none() {
+            if tab.entries.is_empty() {
+                self.status = Some("Trash is already empty".into());
+            } else {
+                self.confirm_empty_trash = true;
+            }
+        }
+    }
+
+    fn empty_trash(&mut self) -> io::Result<()> {
+        self.confirm_empty_trash = false;
+        self.transfer = Some(Transfer::empty_trash()?);
+        self.status = None;
         Ok(())
     }
 
@@ -1346,6 +1366,16 @@ impl Browser {
     }
 
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
+        if self.confirm_empty_trash {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => {
+                    self.confirm_empty_trash = false
+                }
+                KeyCode::Char('y' | 'Y') => self.empty_trash()?,
+                _ => {}
+            }
+            return Ok(false);
+        }
         if let Some(input) = &mut self.input {
             match (key.code, key.modifiers) {
                 (KeyCode::Esc, _) => {
@@ -1546,6 +1576,9 @@ impl Browser {
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.bookmark_current(false)?,
             (KeyCode::Char('d'), KeyModifiers::ALT) => self.bookmark_current(true)?,
             (KeyCode::Char('e'), KeyModifiers::ALT) => self.release_current_device()?,
+            (KeyCode::Char('e'), KeyModifiers::NONE) if self.tabs[self.active].trash => {
+                self.request_empty_trash()
+            }
 
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => self.edit_search(),
             (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
@@ -1600,6 +1633,16 @@ impl Browser {
         }
 
         let point = Position::new(mouse.column, mouse.row);
+        if self.confirm_empty_trash {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                if areas.empty_trash_confirm.contains(point) {
+                    self.empty_trash()?;
+                } else if areas.empty_trash_cancel.contains(point) {
+                    self.confirm_empty_trash = false;
+                }
+            }
+            return Ok(false);
+        }
         if let Some(picker) = &mut self.open_with {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) if areas.app_items.contains(point) => {
@@ -1682,6 +1725,9 @@ impl Browser {
                 if index < self.tabs.len() && index < areas.first_tab + visible_tabs(areas.tabs) {
                     self.switch_tab(index);
                 }
+            }
+            MouseEventKind::Down(MouseButton::Left) if areas.empty_trash_button.contains(point) => {
+                self.request_empty_trash();
             }
             MouseEventKind::Down(MouseButton::Left) if areas.restore_button.contains(point) => {
                 self.restore_selection()?;
