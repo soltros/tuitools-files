@@ -4,6 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, stdout},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -197,7 +198,6 @@ struct Browser {
     active: usize,
     split: Option<Split>,
     show_info: bool,
-    show_view_controls: bool,
     menu: Option<menu::Open>,
     shell_focused: bool,
     preview: view::Preview,
@@ -249,7 +249,6 @@ impl Browser {
             active: 0,
             split: None,
             show_info: false,
-            show_view_controls: false,
             menu: None,
             shell_focused: false,
             preview: view::Preview::default(),
@@ -1417,9 +1416,6 @@ impl Browser {
             (KeyCode::Delete, KeyModifiers::NONE) => self.trash_selection()?,
             (KeyCode::F(3), _) => self.toggle_split()?,
             (KeyCode::F(9), _) => self.show_info = !self.show_info,
-            (KeyCode::Char('o'), KeyModifiers::ALT) => {
-                self.show_view_controls = !self.show_view_controls
-            }
             (KeyCode::Tab, KeyModifiers::NONE) if self.split.is_some() => {
                 if let Some(split) = &self.split {
                     self.switch_tab(split.other);
@@ -1564,12 +1560,6 @@ impl Browser {
         }
         let files = pane.map_or(Rect::default(), |pane| pane.rows);
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) if areas.disclosure.contains(point) => {
-                self.show_view_controls = !self.show_view_controls;
-            }
-            MouseEventKind::Down(MouseButton::Left) if areas.shell_button.contains(point) => {
-                self.toggle_shell()?
-            }
             MouseEventKind::Down(MouseButton::Left) if areas.tabs.contains(point) => {
                 let index = areas.first_tab + usize::from((point.x - areas.tabs.x) / TAB_WIDTH);
                 if index < self.tabs.len() && index < areas.first_tab + visible_tabs(areas.tabs) {
@@ -1586,16 +1576,6 @@ impl Browser {
             {
                 self.edit_search()
             }
-            MouseEventKind::Down(MouseButton::Left) if areas.info_button.contains(point) => {
-                self.show_info = !self.show_info;
-            }
-            MouseEventKind::Down(MouseButton::Left) if areas.view_button.contains(point) => {
-                let tab = &mut self.tabs[self.active];
-                tab.icons = !tab.icons;
-            }
-            MouseEventKind::Down(MouseButton::Left) if areas.split_button.contains(point) => {
-                self.toggle_split()?;
-            }
             MouseEventKind::Down(MouseButton::Left) if areas.location.contains(point) => {
                 match areas
                     .navigation
@@ -1603,13 +1583,8 @@ impl Browser {
                     .position(|area| area.contains(point))
                 {
                     Some(0) => self.history(true)?,
-                    Some(1) => self.history(false)?,
-                    Some(2) => self.parent()?,
-                    Some(3) => {
-                        if let Some(home) = env::home_dir() {
-                            self.navigate(home)?;
-                        }
-                    }
+                    Some(1) => self.parent()?,
+                    Some(2) => self.history(false)?,
                     _ if areas.address.contains(point) => self.edit_location(),
                     _ => {}
                 }
@@ -1796,19 +1771,42 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
 }
 
 fn main() -> io::Result<()> {
-    let mut arguments = env::args_os().skip(1);
+    const USAGE: &str = "Usage: tuitools-files [--ghostty-window] [DIRECTORY]";
+    let mut arguments = env::args_os().skip(1).peekable();
+    let ghostty_window = arguments
+        .next_if(|argument| argument == "--ghostty-window")
+        .is_some();
     let directory = match arguments.next() {
         Some(argument) if argument == "--help" || argument == "-h" => {
-            println!("Usage: tuitools-files [DIRECTORY]");
+            println!("{USAGE}");
             return Ok(());
         }
         Some(argument) => PathBuf::from(argument),
         None => env::current_dir()?,
     };
     if arguments.next().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+    }
+    if ghostty_window {
+        let executable = env::current_exe()?;
+        let absolute_directory = std::path::absolute(directory)?;
+        let error = Command::new("ghostty")
+            .args([
+                "--window-padding-x=0",
+                "--window-padding-y=0",
+                "--window-padding-balance=false",
+                "--window-padding-color=extend-always",
+                "--window-decoration=none",
+                "--gtk-single-instance=false",
+                "--class=io.github.soltros.TuitoolsFiles",
+                "-e",
+            ])
+            .arg(executable)
+            .arg(absolute_directory)
+            .exec();
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Usage: tuitools-files [DIRECTORY]",
+            error.kind(),
+            format!("Could not launch Ghostty: {error}"),
         ));
     }
     let mut browser = Browser::new(directory)?;

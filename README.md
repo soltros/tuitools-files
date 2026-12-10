@@ -8,6 +8,12 @@ A Rust and Ratatui file manager for Arch Linux and Hyprland, part of [tuitools](
 cargo run -- ~/Downloads
 ```
 
+For a dedicated Ghostty window with no terminal padding or decorations:
+
+```sh
+cargo run -- --ghostty-window ~/Downloads
+```
+
 Pass a local directory or omit it to start in the current directory. Files open in their desktop-associated applications through `xdg-open`.
 
 | Input | Action |
@@ -15,15 +21,14 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Up, Down, Home, End | Move the selection |
 | Click a file | Open it in its desktop-associated application |
 | Click or double-click a folder | Select or open the folder |
-| Alt+1 or click Icons | Show the Nerd Font icon grid |
-| Alt+2 or click Details | Show the file list and columns |
+| Alt+1 or View → Icons | Show the Nerd Font icon grid |
+| Alt+2 or View → Details | Show the file list and columns |
 | Ctrl+F or click Search | Search the current folder and its subfolders by filename, with results appearing as they are found |
 | Esc in search results | Return to the folder |
 | Right-click a file, folder, or empty space | Open a context menu for that part of the file pane |
 | Shift+F10 | Open the context menu for the focused item |
 | Click a menu or press F10 | Open the menu bar. Use arrows and Enter to choose an action |
-| Click > or press Alt+O | Show or hide the view controls |
-| F9 or click Info | Toggle the Info sidebar |
+| F9 or View → Toggle Info | Toggle the Info sidebar |
 | F2 | Rename the selected item |
 | F7 or Ctrl+Shift+N | Create a folder |
 | Delete | Move the selection to the desktop Trash using `gio` |
@@ -50,15 +55,15 @@ Pass a local directory or omit it to start in the current directory. Files open 
 | Ctrl+Page Up, Ctrl+Page Down | Switch tabs |
 | Click a tab or scroll over the tab bar | Switch tabs with the mouse |
 | Ctrl+H | Show or hide dotfiles |
-| F3 or click Split | Toggle an optional second file pane |
+| F3 or View → Toggle Split | Toggle an optional second file pane |
 | Tab or click a pane | Switch focus between split panes |
-| F4 or click Terminal | Show or hide the current tab’s embedded terminal |
+| F4 or View → Toggle Terminal | Show or hide the current tab’s embedded terminal |
 | F6 or click a pane | Switch focus between the file browser and a visible terminal |
 | Scroll in the terminal | Browse shell scrollback |
 | F5 | Refresh the listing in the background |
 | Esc while a folder is loading | Cancel the load |
 | Q or Esc | Quit |
 
-The toolbar keeps view controls behind a chevron by default. The browser opens with one file pane in Icons view, with blue Nerd Font folder glyphs and filenames underneath. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view renders Nerd Font glyphs at pixel resolution in Ghostty and Kitty using the Kitty graphics protocol, and in Foot using Sixel when terminal dimensions are available. Other terminals use larger character-cell tiles drawn from the same font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
+The View menu contains the display and panel controls. The browser opens with one file pane in Icons view, with blue Nerd Font folder glyphs and filenames underneath. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Info is hidden at startup. Toggle it for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view renders Nerd Font glyphs at pixel resolution in Ghostty and Kitty using the Kitty graphics protocol, and in Foot using Sixel when terminal dimensions are available. Other terminals use larger character-cell tiles drawn from the same font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
 
 The embedded shell starts in the current folder and stays running when hidden. Each tab has its own session and shell directory. Local transfers use GNU coreutils and skip destination name conflicts. Trash, Devices, and network browsing use GVfs on the desktop D-Bus session. Removable-drive discovery on Arch typically uses the UDisks2 volume monitor. Files imports GTK bookmarks on first use and saves changes in its own XDG configuration directory. Install the GVfs backend for the protocol you use. When a share needs mounting, Files asks GVfs to connect and displays username, domain, password, or server-choice prompts in the app. Passwords are masked and Files asks GVfs not to save them. Copy supports files and folders on accessible shares. Cut uses the backend’s move support. Some backends cannot move folders across filesystems. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.

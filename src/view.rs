@@ -51,15 +51,10 @@ pub(crate) struct Areas {
     pub menu_buttons: Vec<(crate::menu::Menu, Rect)>,
     pub menu_items: Rect,
     pub menu_first: usize,
-    pub disclosure: Rect,
-    pub navigation: [Rect; 4],
-    pub split_button: Rect,
+    pub navigation: [Rect; 3],
     pub search_button: Rect,
     pub restore_button: Rect,
-    pub shell_button: Rect,
     pub shell: Rect,
-    pub view_button: Rect,
-    pub info_button: Rect,
     pub tabs: Rect,
     pub first_tab: usize,
     pub places: Rect,
@@ -772,10 +767,14 @@ fn from_right(area: &mut Rect, width: u16) -> Rect {
     Rect::new(area.right(), area.y, width, area.height)
 }
 
-fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
+fn toolbar_surface(frame: &mut Frame, area: Rect) -> Rect {
     let inset = if area.width >= 14 { 1 } else { 0 };
     let rail = Rect::new(area.x + inset, area.y, area.width - inset * 2, area.height);
-    let mut address = pill_surface(frame, rail, TOOLBAR, BACKGROUND);
+    pill_surface(frame, rail, TOOLBAR, BACKGROUND)
+}
+
+fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
+    let mut address = toolbar_surface(frame, area);
     if let Some(input) = &browser.input {
         let text = format!(
             "{}: {}",
@@ -787,62 +786,42 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         return;
     }
     let tab = &browser.tabs[browser.active];
-    if address.width >= 9 {
-        let utility_width = if tab.trash && address.width >= 25 {
-            18
-        } else if !tab.trash && tab.remote_uri.is_none() && address.width >= 16 {
-            10
+    let utility = if tab.trash && address.width >= 20 {
+        Some((14, "\u{f0e2} Restore"))
+    } else if !tab.trash && tab.remote_uri.is_none() && address.width >= 12 {
+        Some((6, "\u{f002}"))
+    } else {
+        None
+    };
+    if let Some((width, glyph)) = utility {
+        let utility = from_right(&mut address, width);
+        address.width -= 1;
+        let button = pill_surface(frame, utility, CHIP, TOOLBAR);
+        if tab.trash {
+            areas.restore_button = button;
         } else {
-            6
-        };
-        let utility = from_right(&mut address, utility_width);
-        if address.width >= 4 {
-            address.width -= 1;
+            areas.search_button = button;
         }
-        let mut buttons = pill_surface(frame, utility, CHIP, TOOLBAR);
-        let button_style = Style::default().fg(ACCENT).bg(CHIP);
-        if utility_width == 18 {
-            areas.restore_button = from_right(&mut buttons, 12);
-            frame.render_widget(
-                Paragraph::new("\u{f0e2} Restore")
-                    .style(button_style)
-                    .centered(),
-                areas.restore_button,
-            );
-        } else if utility_width == 10 {
-            areas.search_button = from_right(&mut buttons, 4);
-            frame.render_widget(
-                Paragraph::new("\u{f002}").style(button_style).centered(),
-                areas.search_button,
-            );
-        }
-        areas.disclosure = buttons;
-        let (glyph, color) = if browser.show_view_controls {
-            ("⌄", ACCENT)
-        } else {
-            (">", TEXT)
-        };
         frame.render_widget(
             Paragraph::new(glyph)
-                .style(button_style.fg(color).add_modifier(Modifier::BOLD))
+                .style(Style::default().fg(ACCENT).bg(CHIP))
                 .centered(),
-            buttons,
+            button,
         );
     }
-    if address.width >= 30 {
-        let navigation = Rect::new(address.x, address.y, 14, address.height);
+    if address.width >= 23 {
+        let navigation = Rect::new(address.x, address.y, 11, address.height);
         let buttons = pill_surface(frame, navigation, CHIP, TOOLBAR);
         for (index, (glyph, enabled)) in [
             (
                 "\u{f060}",
                 tab.trash || tab.search.is_some() || !tab.back.is_empty(),
             ),
-            ("\u{f061}", !tab.forward.is_empty()),
             (
                 "\u{f062}",
                 tab.trash || tab.remote_uri.is_some() || tab.directory.parent().is_some(),
             ),
-            ("\u{f015}", true),
+            ("\u{f061}", !tab.forward.is_empty()),
         ]
         .into_iter()
         .enumerate()
@@ -854,8 +833,8 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
                 .fg(if enabled { TEXT } else { MUTED });
             frame.render_widget(Paragraph::new(glyph).style(style).centered(), button);
         }
-        address.x += 15;
-        address.width -= 15;
+        address.x += 12;
+        address.width -= 12;
     }
     areas.address = address;
     let path = display_path(tab);
@@ -872,61 +851,6 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
         "\u{f115}"
     };
     draw_pill(frame, address, &text, glyph, false);
-}
-
-fn draw_view_controls(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
-    if area.is_empty() {
-        return;
-    }
-    let tab = &browser.tabs[browser.active];
-    let show_terminal = !tab.trash && tab.remote_uri.is_none() && area.width >= 50;
-    let group_width = if show_terminal { 48 } else { 35 }.min(area.width);
-    let margin = u16::from(group_width < area.width);
-    let group = Rect::new(
-        area.right() - group_width - margin,
-        area.y,
-        group_width,
-        area.height,
-    );
-    let mut area = pill_surface(frame, group, CHIP, BACKGROUND);
-    if show_terminal {
-        areas.shell_button = from_right(&mut area, 13);
-    }
-    let compact = area.width < 33;
-    let button_width = (area.width / 3).max(1);
-    areas.split_button = from_right(&mut area, if compact { button_width } else { 11 });
-    areas.info_button = from_right(&mut area, if compact { button_width } else { 10 });
-    areas.view_button = from_right(&mut area, if compact { button_width } else { 12 });
-    for (button, label, active) in [
-        (areas.shell_button, "\u{f120} Terminal", tab.shell_visible),
-        (
-            areas.split_button,
-            "\u{f0db} Split",
-            browser.split.is_some(),
-        ),
-        (areas.info_button, "\u{f05a} Info", browser.show_info),
-        (
-            areas.view_button,
-            if tab.icons {
-                "\u{f03a} Details"
-            } else {
-                "\u{f009} Icons"
-            },
-            false,
-        ),
-    ] {
-        let style = if active {
-            Style::default().fg(ACCENT).bg(ADDRESS_FOCUS)
-        } else {
-            Style::default().fg(TEXT).bg(CHIP)
-        };
-        let label = if compact {
-            label.split_once(' ').map_or(label, |(glyph, _)| glyph)
-        } else {
-            label
-        };
-        frame.render_widget(Paragraph::new(label).style(style).centered(), button);
-    }
 }
 
 fn draw_menu_bar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Areas) {
@@ -1029,6 +953,85 @@ fn draw_menu(frame: &mut Frame, bar: Rect, open: &crate::menu::Open, areas: &mut
     popup
 }
 
+fn draw_status(frame: &mut Frame, area: Rect, browser: &Browser) {
+    if area.is_empty() {
+        return;
+    }
+    let mut rail = toolbar_surface(frame, area);
+    let tab = &browser.tabs[browser.active];
+    let activity = if let Some(job) = &tab.listing {
+        let path = if tab.trash && matches!(job.action, crate::listing::Action::Trash) {
+            "Trash".to_owned()
+        } else {
+            job.target.label()
+        };
+        Some(format!("Loading {path}  ·  Esc to cancel"))
+    } else if tab.trash {
+        Some(format!(
+            "{} in Trash  ·  {} selected  ·  R Restore",
+            tab.entries.len(),
+            tab.selected.len()
+        ))
+    } else if let Some(search) = &tab.search {
+        if search.running() {
+            Some(format!(
+                "Searching subfolders…  ·  {} matches  ·  Esc to stop",
+                tab.entries.len()
+            ))
+        } else {
+            Some(format!(
+                "{} matches  ·  {} selected  ·  Esc to return to folder",
+                tab.entries.len(),
+                tab.selected.len()
+            ))
+        }
+    } else {
+        None
+    };
+    let transfer = browser
+        .transfer
+        .as_ref()
+        .map(|transfer| transfer.progress());
+    let message = transfer
+        .as_deref()
+        .or(browser.status.as_deref())
+        .or(activity.as_deref());
+    if let Some(message) = message {
+        let inner = pill_surface(frame, rail, ADDRESS, TOOLBAR);
+        let text = message.replace(char::is_control, "�");
+        let line = Line::from(vec![
+            Span::styled(" \u{f05a}  ", Style::default().fg(ACCENT)),
+            Span::raw(text),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().fg(TEXT).bg(ADDRESS)),
+            inner,
+        );
+        return;
+    }
+    let folders = tab.entries.partition_point(|entry| entry.directory);
+    let files = tab.entries.len() - folders;
+    let count = format!(" {folders} folders  ·  {files} files ");
+    let selection = format!(" {} selected ", tab.selected.len());
+    let selection_width = selection.width() as u16 + 2;
+    if rail.width >= selection_width + 14 {
+        let badge = from_right(&mut rail, selection_width);
+        let inner = pill_surface(frame, badge, CHIP, TOOLBAR);
+        frame.render_widget(
+            Paragraph::new(selection).style(Style::default().fg(TEXT).bg(CHIP)),
+            inner,
+        );
+        rail.width -= 1;
+    }
+    let group_width = (count.width() as u16 + 2).min(rail.width);
+    let group = Rect::new(rail.x, rail.y, group_width, rail.height);
+    let inner = pill_surface(frame, group, ADDRESS, TOOLBAR);
+    frame.render_widget(
+        Paragraph::new(count).style(Style::default().fg(TEXT).bg(ADDRESS)),
+        inner,
+    );
+}
+
 pub(crate) fn draw(
     frame: &mut Frame,
     browser: &mut Browser,
@@ -1043,7 +1046,6 @@ pub(crate) fn draw(
     let [
         menu_bar,
         location,
-        controls,
         tabs,
         body,
         shell_area,
@@ -1052,9 +1054,6 @@ pub(crate) fn draw(
     ] = Layout::vertical([
         Constraint::Length(u16::from(frame.area().height >= 6)),
         Constraint::Length(1),
-        Constraint::Length(u16::from(
-            browser.show_view_controls && browser.input.is_none() && frame.area().height >= 5,
-        )),
         Constraint::Length(u16::from(
             browser.tabs.len() > 1 && frame.area().height >= 7,
         )),
@@ -1096,7 +1095,6 @@ pub(crate) fn draw(
     let active = browser.active;
     draw_menu_bar(frame, menu_bar, browser, &mut areas);
     draw_toolbar(frame, location, browser, &mut areas);
-    draw_view_controls(frame, controls, browser, &mut areas);
 
     let visible = visible_tabs(tabs);
     areas.first_tab = active.saturating_add(1).saturating_sub(visible);
@@ -1193,53 +1191,7 @@ pub(crate) fn draw(
     if info_width > 0 {
         draw_info(frame, info, tab, &mut browser.preview);
     }
-    let folders = tab.entries.partition_point(|entry| entry.directory);
-    let summary = format!(
-        " {folders} folders  │  {} files  │  {} selected",
-        tab.entries.len() - folders,
-        tab.selected.len()
-    );
-    let summary = if let Some(job) = &tab.listing {
-        let path = if tab.trash && matches!(job.action, crate::listing::Action::Trash) {
-            "Trash".to_owned()
-        } else {
-            job.target.label()
-        };
-        format!(" Loading {path}  │  Esc to cancel")
-    } else if tab.trash {
-        format!(
-            " {} in Trash  │  {} selected  │  R Restore",
-            tab.entries.len(),
-            tab.selected.len()
-        )
-    } else if let Some(search) = &tab.search {
-        if search.running() {
-            format!(
-                " Searching subfolders…  │  {} matches  │  Esc to stop",
-                tab.entries.len()
-            )
-        } else {
-            format!(
-                " {} matches  │  {} selected  │  Esc to return to folder",
-                tab.entries.len(),
-                tab.selected.len()
-            )
-        }
-    } else {
-        summary
-    };
-    let progress = browser
-        .transfer
-        .as_ref()
-        .map(|transfer| transfer.progress());
-    let message = progress
-        .as_deref()
-        .or(browser.status.as_deref())
-        .unwrap_or(&summary);
-    frame.render_widget(
-        Paragraph::new(message).style(Style::default().fg(TEXT).bg(TOOLBAR)),
-        status,
-    );
+    draw_status(frame, status, browser);
 
     let commands = if browser.input.is_some() {
         [
@@ -1391,56 +1343,6 @@ mod tests {
         assert!(areas.panes[0].unwrap().rows.width < tiles.width);
     }
     #[test]
-    fn chevron_reveals_the_view_controls_without_shrinking_the_address() {
-        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-
-        let mut browser = Browser::new(env::current_dir().unwrap()).unwrap();
-        let mut terminal = Terminal::new(TestBackend::new(78, 24)).unwrap();
-        let mut areas = Areas::default();
-        let click = |area: Rect| MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: area.x + area.width / 2,
-            row: area.y,
-            modifiers: KeyModifiers::NONE,
-        };
-
-        terminal
-            .draw(|frame| areas = draw(frame, &mut browser, None))
-            .unwrap();
-        let address = areas.address;
-        assert!(!areas.disclosure.is_empty());
-        assert!(
-            areas.info_button.is_empty()
-                && areas.split_button.is_empty()
-                && areas.view_button.is_empty()
-        );
-
-        browser.mouse(click(areas.disclosure), &areas).unwrap();
-        terminal
-            .draw(|frame| areas = draw(frame, &mut browser, None))
-            .unwrap();
-        assert_eq!(areas.address, address);
-        assert!(
-            !areas.info_button.is_empty()
-                && !areas.split_button.is_empty()
-                && !areas.view_button.is_empty()
-        );
-        let file_width = areas.panes[0].unwrap().rows.width;
-
-        browser.mouse(click(areas.info_button), &areas).unwrap();
-        terminal
-            .draw(|frame| areas = draw(frame, &mut browser, None))
-            .unwrap();
-        assert!(areas.panes[0].unwrap().rows.width < file_width);
-
-        browser.mouse(click(areas.disclosure), &areas).unwrap();
-        terminal
-            .draw(|frame| areas = draw(frame, &mut browser, None))
-            .unwrap();
-        assert!(areas.info_button.is_empty());
-        assert_eq!(areas.address, address);
-    }
-    #[test]
     fn menu_items_use_the_same_actions_as_keyboard_shortcuts() {
         use crossterm::event::{
             KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -1460,7 +1362,6 @@ mod tests {
             .unwrap();
         assert_eq!(areas.menu_buttons.len(), 6);
         assert!(!areas.menu_items.is_empty());
-        assert!(areas.view_button.is_empty());
         let new_folder = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: areas.menu_items.x + 1,
@@ -1526,5 +1427,51 @@ mod tests {
             .unwrap();
         assert!(browser.menu.is_none());
         assert_eq!(browser.clipboard.as_ref().unwrap().paths.len(), 2);
+    }
+    #[test]
+    fn toolbar_places_up_between_history_buttons_and_fills_the_viewport() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let mut browser = Browser::new(child).unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        let mut terminal = Terminal::new(TestBackend::new(78, 24)).unwrap();
+        let mut areas = Areas::default();
+        terminal
+            .draw(|frame| areas = draw(frame, &mut browser, None))
+            .unwrap();
+
+        let cell = terminal.backend().buffer();
+        for (button, glyph) in areas
+            .navigation
+            .into_iter()
+            .zip(["\u{f060}", "\u{f062}", "\u{f061}"])
+        {
+            assert_eq!(cell[(button.x + 1, button.y)].symbol(), glyph);
+        }
+        assert!(!areas.search_button.is_empty());
+        assert!(areas.menu_items.is_empty());
+        assert_eq!(cell[(0, 0)].bg, BACKGROUND);
+        assert_eq!(cell[(77, 23)].bg, BACKGROUND);
+        assert_eq!(cell[(1, 23)].symbol(), "\u{e0b6}");
+
+        let up = areas.navigation[1];
+        browser
+            .mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: up.x + 1,
+                    row: up.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &areas,
+            )
+            .unwrap();
+        crate::tests::wait_for_listing(&mut browser);
+        assert_eq!(
+            browser.tabs[0].directory,
+            root.path().canonicalize().unwrap()
+        );
     }
 }

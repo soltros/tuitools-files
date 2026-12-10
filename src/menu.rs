@@ -124,7 +124,6 @@ const HELP_ITEMS: &[Item] = &[item("Keyboard shortcuts", "", Command::Shortcuts)
 
 const SHORTCUTS_ITEMS: &[Item] = &[
     item("Open menu bar", "F10", Command::Text),
-    item("Show toolbar controls", "Alt+O", Command::Text),
     item("Extend selection", "Shift+Arrow", Command::Text),
     item("Switch tabs", "Ctrl+PgUp/Dn", Command::Text),
     item("Switch terminal focus", "F6", Command::Text),
