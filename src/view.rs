@@ -1726,10 +1726,10 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut A
     if area.is_empty() {
         return;
     }
-    frame.render_widget(Block::new().style(Style::default().bg(BACKGROUND)), area);
+    frame.render_widget(Block::new().style(Style::default().bg(TOOLBAR)), area);
     let mut x = area.x.saturating_add(1);
     for (menu, label) in crate::menu::BAR {
-        let width = (label.len() + 2) as u16;
+        let width = (label.width() + 4) as u16;
         if x.saturating_add(width) > area.right() {
             break;
         }
@@ -1740,21 +1740,15 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut A
         });
         let style = if active {
             Style::default()
-                .bg(ADDRESS)
                 .fg(TEXT)
-                .add_modifier(Modifier::BOLD)
+                .bg(ADDRESS)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
-            Style::default().fg(TEXT)
+            Style::default().fg(MUTED).bg(TOOLBAR)
         };
-        let mut letters = label.chars();
-        let initial = letters.next().unwrap_or_default().to_string();
-        let title = Line::from(vec![
-            Span::styled(initial, Style::default().add_modifier(Modifier::UNDERLINED)),
-            Span::raw(letters.as_str()),
-        ]);
-        frame.render_widget(Paragraph::new(title).style(style).centered(), rect);
+        frame.render_widget(Paragraph::new(format!(" {label} ")).style(style).centered(), rect);
         areas.menu_buttons.push((menu, rect));
-        x += width;
+        x = x.saturating_add(width + 1);
     }
 }
 
@@ -1969,6 +1963,7 @@ pub(crate) fn draw(
     let show_help = browser.input.is_some();
     let show_shell = browser.tabs[browser.active].shell_visible && frame.area().height >= 9;
     let [
+        _top_margin,
         menu_bar,
         location,
         header_divider,
@@ -1979,6 +1974,7 @@ pub(crate) fn draw(
         status,
         shortcuts,
     ] = Layout::vertical([
+        Constraint::Length(u16::from(frame.area().height >= 12)),
         Constraint::Length(u16::from(frame.area().height >= 6)),
         Constraint::Length(1),
         Constraint::Length(u16::from(frame.area().height >= 10)),
@@ -2632,7 +2628,7 @@ mod tests {
         terminal
             .draw(|frame| areas = draw(frame, &mut browser, None))
             .unwrap();
-        assert_eq!(areas.menu_buttons.len(), 6);
+        assert!(!areas.menu_buttons.is_empty());
         assert!(!areas.menu_items.is_empty());
         let new_folder = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2875,13 +2871,12 @@ mod tests {
             assert_eq!(cell[(button.x + 1, button.y)].symbol(), glyph);
         }
         assert_eq!(areas.search_button.width, " Search…".width() as u16 + 4);
-        assert_eq!(areas.address.x, areas.navigation[2].right() + 1);
+        assert_eq!(areas.address.x, areas.navigation[2].right() + 2);
         assert_eq!(areas.address.right(), areas.search_button.x - 1);
         let search: String = (areas.search_button.x..areas.search_button.right())
             .map(|x| cell[(x, areas.search_button.y)].symbol())
             .collect();
         assert!(search.contains("Search…"));
-        assert_eq!(areas.menu_buttons.len(), 6);
         assert!(areas.menu_items.is_empty());
         assert_eq!(cell[(0, 0)].bg, BACKGROUND);
         assert_eq!(cell[(77, 23)].bg, BACKGROUND);

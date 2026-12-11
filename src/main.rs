@@ -437,6 +437,9 @@ struct Browser {
     settings: settings::Settings,
     menu: Option<menu::Open>,
     open_with: Option<open_with::Picker>,
+    terminal_reset: bool,
+    plugins: Vec<plugins::Plugin>,
+    plugin_tasks: Vec<plugins::Running>,
     bulk_rename: Option<ops::BulkRename>,
     connect_dialog: Option<connect::Dialog>,
     shell_focused: bool,
@@ -471,6 +474,7 @@ impl Browser {
 
     fn start(target: Location, reveal: BTreeSet<OsString>, show_hidden: bool) -> io::Result<Self> {
         let settings = settings::Settings::load();
+        let (plugins, plugin_errors) = plugins::load_all();
         let mut places = Vec::new();
         if let Some(home) = env::home_dir() {
             places.push(("Home", home.clone()));
@@ -501,7 +505,7 @@ impl Browser {
         let mut tab = Tab::new(directory, Vec::new(), show_hidden);
         tab.view_mode = settings.default_view;
         tab.listing = Some(listing::Job::start(target, action, show_hidden)?);
-        let (bookmarks, status, status_tone) = match bookmarks::load() {
+        let (bookmarks, mut status, mut status_tone) = match bookmarks::load() {
             Ok(bookmarks) => (bookmarks, None, StatusTone::Info),
             Err(error) => (
                 Vec::new(),
@@ -509,6 +513,12 @@ impl Browser {
                 StatusTone::Error,
             ),
         };
+        if status.is_none()
+            && let Some(error) = plugin_errors.first()
+        {
+            status = Some(format!("Plugin load skipped: {error}"));
+            status_tone = StatusTone::Error;
+        }
         Ok(Self {
             tabs: vec![tab],
             active: 0,
@@ -518,6 +528,9 @@ impl Browser {
             settings,
             menu: None,
             open_with: None,
+            terminal_reset: false,
+            plugins,
+            plugin_tasks: Vec::new(),
             bulk_rename: None,
             connect_dialog: None,
             shell_focused: false,
@@ -1614,10 +1627,17 @@ impl Browser {
         }
     }
 
-    fn set_default_view(&mut self) {
-        self.settings.default_view = self.tabs[self.active].view_mode;
-        self.save_settings();
-        self.set_status(StatusTone::Success, format!("Default view: {}", self.settings.default_view.label()));
+    fn set_default_view(&mut self, mode: sort::ViewMode) {
+        self.settings.default_view = mode;
+        match self.settings.save() {
+            Ok(()) => self.set_status(
+                StatusTone::Success,
+                format!("Default view: {}", self.settings.default_view.label()),
+            ),
+            Err(error) => {
+                self.set_status(StatusTone::Error, format!("Could not save settings: {error}"));
+            }
+        }
     }
 
     fn sort_by(&mut self, key: sort::SortKey) {
@@ -2215,7 +2235,7 @@ impl Browser {
         };
         self.shell_focused = false;
         self.last_click = None;
-        let mut open = menu::Open::new(menu::Menu::Context(context));
+        let mut open = menu::Open::new(menu::Menu::Context(context), &self.plugins);
         open.anchor = anchor;
         self.menu = Some(open);
     }
@@ -2255,6 +2275,7 @@ impl Browser {
             }
             Some(open_with::Update::Finished(result)) => {
                 self.open_with = None;
+                self.terminal_reset = true;
                 let (tone, message) = match result {
                     Ok(message) => (StatusTone::Success, message),
                     Err(error) => (
@@ -2267,6 +2288,10 @@ impl Browser {
             }
             None => false,
         }
+    }
+
+    pub(crate) fn take_terminal_reset(&mut self) -> bool {
+        std::mem::take(&mut self.terminal_reset)
     }
 
     fn menu_command(&mut self, command: menu::Command) -> io::Result<bool> {
@@ -2285,7 +2310,9 @@ impl Browser {
                 Location::Remote("network:///".into()),
             ))?,
             menu::Command::Trash => self.open_trash()?,
-            menu::Command::Shortcuts => self.menu = Some(menu::Open::new(menu::Menu::Shortcuts)),
+            menu::Command::Shortcuts => {
+                self.menu = Some(menu::Open::new(menu::Menu::Shortcuts, &self.plugins))
+            }
             menu::Command::ShowInfo => {
                 self.show_info = true;
                 self.save_settings();
@@ -2317,7 +2344,20 @@ impl Browser {
             menu::Command::CopyToOtherPane => self.transfer_to_other_pane(Mode::Copy)?,
             menu::Command::MoveToOtherPane => self.transfer_to_other_pane(Mode::Move)?,
             menu::Command::SetView(mode) => self.set_view_mode(mode),
-            menu::Command::SetDefaultView => self.set_default_view(),
+            menu::Command::SetDefaultView(mode) => self.set_default_view(mode),
+            menu::Command::ToggleDefaultIcons => {
+                self.show_icons = !self.show_icons;
+                self.save_settings();
+            }
+            menu::Command::ToggleDefaultInfo => {
+                self.show_info = !self.show_info;
+                self.save_settings();
+                if !self.show_info
+                    && self.tabs[self.active].view_mode != sort::ViewMode::Columns
+                {
+                    self.preview.clear();
+                }
+            }
             menu::Command::ToggleIcons => {
                 self.show_icons = !self.show_icons;
                 self.save_settings();
@@ -2334,6 +2374,8 @@ impl Browser {
             menu::Command::ToggleSortOrder => self.toggle_sort_order(),
             menu::Command::ToggleDirsFirst => self.toggle_dirs_first(),
             menu::Command::StartFilter => self.start_filter(),
+            menu::Command::Plugin(index) => self.run_plugin(index)?,
+            menu::Command::ReloadPlugins => self.reload_plugins(),
             menu::Command::Text | menu::Command::Separator => {}
         }
         Ok(false)
@@ -2344,8 +2386,60 @@ impl Browser {
             .menu
             .as_ref()
             .is_some_and(|open| open.menu == selection);
-        self.menu = (!same).then(|| menu::Open::new(selection));
+        self.menu = (!same).then(|| menu::Open::new(selection, &self.plugins));
         self.shell_focused = false;
+    }
+
+    fn run_plugin(&mut self, index: usize) -> io::Result<()> {
+        let Some(plugin) = self.plugins.get(index) else {
+            self.set_status(StatusTone::Error, "Plugin is no longer available");
+            return Ok(());
+        };
+        let plugin = plugin.clone();
+        let current = self.tabs[self.active].location();
+        let mut selected = self.selected_paths();
+        if selected.is_empty() {
+            selected.push(current.clone());
+        }
+        let task = plugin.start(current, selected)?;
+        self.set_status(StatusTone::Info, format!("Running plugin {}…", task.name));
+        self.plugin_tasks.push(task);
+        Ok(())
+    }
+
+    fn reload_plugins(&mut self) {
+        let (plugins, errors) = plugins::load_all();
+        let count = plugins.len();
+        self.plugins = plugins;
+        self.menu = Some(menu::Open::new(menu::Menu::Plugins, &self.plugins));
+        if let Some(error) = errors.first() {
+            self.set_status(StatusTone::Error, format!("Plugin load skipped: {error}"));
+        } else {
+            self.set_status(StatusTone::Success, format!("Loaded {count} plugins"));
+        }
+    }
+
+    fn poll_plugins(&mut self) -> bool {
+        let mut finished = Vec::new();
+        self.plugin_tasks.retain(|task| {
+            if let Some(result) = task.poll() {
+                finished.push((task.name.clone(), result));
+                false
+            } else {
+                true
+            }
+        });
+        let changed = !finished.is_empty();
+        for (name, result) in &finished {
+            match result {
+                Ok(message) => {
+                    self.refresh_tabs();
+                    self.set_status(StatusTone::Success, message.clone());
+                }
+                Err(error) => self.set_status(StatusTone::Error, format!("{name}: {error}")),
+            }
+        }
+        changed
     }
 
     fn key(&mut self, key: KeyEvent) -> io::Result<bool> {
@@ -2900,9 +2994,7 @@ impl Browser {
                 }
                 MouseEventKind::Down(MouseButton::Left) if areas.app_items.contains(point) => {
                     let index = areas.app_first + usize::from(point.y - areas.app_items.y);
-                    if !picker.launching && index < picker.names.len() {
-                        picker.selection = index;
-                    }
+                    picker.click_item(index)?;
                 }
                 MouseEventKind::Down(MouseButton::Left) if areas.app_open.contains(point) => {
                     picker.choose(open_with::Action::Open)?;
@@ -2923,41 +3015,57 @@ impl Browser {
             }
             return Ok(false);
         }
+        if let Some(open) = &mut self.menu {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    for _ in 0..3 {
+                        let _ = open.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                    }
+                    return Ok(false);
+                }
+                MouseEventKind::ScrollDown => {
+                    for _ in 0..3 {
+                        let _ = open.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                    }
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
         if mouse.kind == MouseEventKind::Moved {
             if self.menu.is_some() {
-                if let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point)) {
-                    let menu = *menu;
-                    if self.menu.as_ref().is_some_and(|open| open.menu != menu) {
-                        self.menu = Some(menu::Open::new(menu));
-                        return Ok(false);
-                    }
+                if !self.menu.as_ref().is_some_and(|open| matches!(open.menu, menu::Menu::Context(_)))
+                    && let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point))
+                    && self.menu.as_ref().is_some_and(|open| open.menu != *menu)
+                {
+                    self.menu = Some(menu::Open::new(*menu, &self.plugins));
+                    return Ok(false);
                 }
                 if areas.menu_items.contains(point) {
                     let row = areas.menu_first + usize::from(point.y - areas.menu_items.y);
-                    if let Some(open) = &mut self.menu
-                        && open.menu.items().get(row).is_some_and(|item| {
-                            !matches!(item.command, menu::Command::Separator | menu::Command::Text)
-                        })
-                    {
-                        open.selection = row;
+                    let command = self.menu.as_ref()
+                        .and_then(|open| open.items.get(row))
+                        .map(|item| item.command);
+                    if let Some(command) = command {
+                        if !matches!(command, menu::Command::Separator | menu::Command::Text)
+                            && let Some(open) = &mut self.menu
+                        {
+                            open.selection = row;
+                        }
                     }
                 }
             }
             return Ok(false);
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-            if let Some((menu, _)) = areas
-                .menu_buttons
-                .iter()
-                .find(|(_, area)| area.contains(point))
-            {
+            if let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point)) {
                 self.toggle_menu(*menu);
                 return Ok(false);
             }
             if let Some(open) = &self.menu {
                 if areas.menu_items.contains(point) {
                     let row = areas.menu_first + usize::from(point.y - areas.menu_items.y);
-                    if let Some(item) = open.menu.items().get(row) {
+                    if let Some(item) = open.items.get(row) {
                         return self.menu_command(item.command);
                     }
                 } else {
@@ -3170,6 +3278,7 @@ mod menu;
 mod mount;
 mod open_with;
 mod ops;
+mod plugins;
 mod preview;
 mod remote;
 mod remote_transfer;

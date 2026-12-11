@@ -59,6 +59,14 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         dirty |= browser.poll_directories();
         dirty |= browser.poll_devices();
         dirty |= browser.poll_open_with();
+        dirty |= browser.poll_plugins();
+        if browser.take_terminal_reset() {
+            terminal.clear()?;
+            if let Some(font) = &mut font {
+                font.invalidate();
+            }
+            dirty = true;
+        }
         dirty |= browser.preview.poll();
         for tab in &mut browser.tabs {
             if let Some(shell) = &mut tab.shell {

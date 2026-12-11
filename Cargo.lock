@@ -1204,6 +1204,7 @@ dependencies = [
  "ratatui",
  "tempfile",
  "time",
+ "toml",
  "unicode-width",
  "vt100",
 ]

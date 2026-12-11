@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Position;
 
@@ -10,6 +12,7 @@ pub(crate) enum Menu {
     View,
     Go,
     Bookmarks,
+    Plugins,
     Help,
     Shortcuts,
     Context(Context),
@@ -51,17 +54,22 @@ pub(crate) enum Command {
     CopyToOtherPane,
     MoveToOtherPane,
     SetView(ViewMode),
-    SetDefaultView,
+    SetDefaultView(ViewMode),
+    ToggleDefaultIcons,
+    ToggleDefaultInfo,
     ToggleIcons,
     SortBy(SortKey),
     ToggleSortOrder,
     ToggleDirsFirst,
     StartFilter,
+    Plugin(usize),
+    ReloadPlugins,
 }
 
+#[derive(Clone)]
 pub(crate) struct Item {
-    pub label: &'static str,
-    pub shortcut: &'static str,
+    pub label: Cow<'static, str>,
+    pub shortcut: Cow<'static, str>,
     pub command: Command,
 }
 
@@ -77,34 +85,35 @@ const fn key(
     modifiers: KeyModifiers,
 ) -> Item {
     Item {
-        label,
-        shortcut,
+        label: Cow::Borrowed(label),
+        shortcut: Cow::Borrowed(shortcut),
         command: Command::Key(code, modifiers),
     }
 }
 
 const fn item(label: &'static str, shortcut: &'static str, command: Command) -> Item {
     Item {
-        label,
-        shortcut,
+        label: Cow::Borrowed(label),
+        shortcut: Cow::Borrowed(shortcut),
         command,
     }
 }
 
 const fn sep() -> Item {
     Item {
-        label: "",
-        shortcut: "",
+        label: Cow::Borrowed(""),
+        shortcut: Cow::Borrowed(""),
         command: Command::Separator,
     }
 }
 
-pub(crate) const BAR: [(Menu, &str); 6] = [
+pub(crate) const BAR: [(Menu, &str); 7] = [
     (Menu::File, "File"),
     (Menu::Edit, "Edit"),
     (Menu::View, "View"),
     (Menu::Go, "Go"),
     (Menu::Bookmarks, "Bookmarks"),
+    (Menu::Plugins, "Plugins"),
     (Menu::Help, "Help"),
 ];
 
@@ -153,9 +162,44 @@ const VIEW_ITEMS: &[Item] = &[
     item("Icons", "Alt+1", Command::SetView(ViewMode::Icons)),
     item("Details", "Alt+2", Command::SetView(ViewMode::Details)),
     item("Compact", "Alt+3", Command::SetView(ViewMode::Compact)),
-    item("Plain (icon-less)", "Alt+4", Command::SetView(ViewMode::Plain)),
-    item("Columns (Miller)", "Alt+5", Command::SetView(ViewMode::Columns)),
-    item("Set current view as default", "", Command::SetDefaultView),
+    item(
+        "Plain (icon-less)",
+        "Alt+4",
+        Command::SetView(ViewMode::Plain),
+    ),
+    item(
+        "Columns (Miller)",
+        "Alt+5",
+        Command::SetView(ViewMode::Columns),
+    ),
+    sep(),
+    item(
+        "Default view: Icons",
+        "",
+        Command::SetDefaultView(ViewMode::Icons),
+    ),
+    item(
+        "Default view: Details",
+        "",
+        Command::SetDefaultView(ViewMode::Details),
+    ),
+    item(
+        "Default view: Compact",
+        "",
+        Command::SetDefaultView(ViewMode::Compact),
+    ),
+    item(
+        "Default view: Plain",
+        "",
+        Command::SetDefaultView(ViewMode::Plain),
+    ),
+    item(
+        "Default view: Columns",
+        "",
+        Command::SetDefaultView(ViewMode::Columns),
+    ),
+    item("Default: Show icons", "", Command::ToggleDefaultIcons),
+    item("Default: Show Info", "", Command::ToggleDefaultInfo),
     sep(),
     item("Show icons", "Alt+I", Command::ToggleIcons),
     key("Show hidden files", "Ctrl+H", Char('h'), CTRL),
@@ -195,6 +239,8 @@ const BOOKMARKS_ITEMS: &[Item] = &[
 
 const HELP_ITEMS: &[Item] = &[item("Keyboard shortcuts", "", Command::Shortcuts)];
 
+const PLUGINS_ITEMS: &[Item] = &[item("Reload plugins", "", Command::ReloadPlugins)];
+
 const SHORTCUTS_ITEMS: &[Item] = &[
     item("Views (Icons/Det/Cmp/Plain/Col)", "Alt+1..5", Command::Text),
     item("Toggle icons on/off", "Alt+I", Command::Text),
@@ -207,7 +253,7 @@ const SHORTCUTS_ITEMS: &[Item] = &[
     item("Split / Terminal / Focus", "F3 / F4 / F6", Command::Text),
     item("Switch tabs", "Ctrl+PgUp/Dn", Command::Text),
     item("Connect to Server", "Ctrl+K", Command::Text),
-    item("Open menu bar / Context", "F10 / Shift+F10", Command::Text),
+    item("Open menu / Context", "F10 / Shift+F10", Command::Text),
 ];
 
 const LOCAL_ITEM: &[Item] = &[
@@ -280,6 +326,7 @@ impl Menu {
             'v' => Some(Self::View),
             'g' => Some(Self::Go),
             'b' => Some(Self::Bookmarks),
+            'p' => Some(Self::Plugins),
             'h' => Some(Self::Help),
             _ => None,
         }
@@ -300,6 +347,7 @@ impl Menu {
             Self::View => VIEW_ITEMS,
             Self::Go => GO_ITEMS,
             Self::Bookmarks => BOOKMARKS_ITEMS,
+            Self::Plugins => PLUGINS_ITEMS,
             Self::Help => HELP_ITEMS,
             Self::Shortcuts => SHORTCUTS_ITEMS,
             Self::Context(context) => match context {
@@ -318,25 +366,43 @@ pub(crate) struct Open {
     pub menu: Menu,
     pub selection: usize,
     pub anchor: Option<Position>,
+    pub items: Vec<Item>,
+    plugins: Vec<crate::plugins::Plugin>,
 }
 
 impl Open {
-    pub(crate) fn new(menu: Menu) -> Self {
+    pub(crate) fn new(menu: Menu, plugins: &[crate::plugins::Plugin]) -> Self {
+        let mut items = menu.items().to_vec();
+        let include_plugins = matches!(menu, Menu::Plugins | Menu::Context(_));
+        if include_plugins && !plugins.is_empty() {
+            if menu != Menu::Plugins {
+                items.push(sep());
+            }
+            for (index, plugin) in plugins.iter().enumerate() {
+                items.push(Item {
+                    label: Cow::Owned(format!("{}", plugin.name)),
+                    shortcut: Cow::Borrowed(""),
+                    command: Command::Plugin(index),
+                });
+            }
+        }
         Self {
             menu,
             selection: 0,
             anchor: None,
+            items,
+            plugins: plugins.to_vec(),
         }
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<Command> {
-        let items = self.menu.items();
+        let items = &self.items;
         match key.code {
-            KeyCode::Left if !matches!(self.menu, Menu::Context(_)) => {
-                *self = Self::new(self.menu.neighbor(-1))
+            KeyCode::Left if BAR.iter().any(|(menu, _)| *menu == self.menu) => {
+                *self = Self::new(self.menu.neighbor(-1), &self.plugins)
             }
-            KeyCode::Right if !matches!(self.menu, Menu::Context(_)) => {
-                *self = Self::new(self.menu.neighbor(1))
+            KeyCode::Right if BAR.iter().any(|(menu, _)| *menu == self.menu) => {
+                *self = Self::new(self.menu.neighbor(1), &self.plugins)
             }
             KeyCode::Up => {
                 let mut next = self.selection;

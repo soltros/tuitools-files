@@ -25,20 +25,19 @@ pub(super) fn draw_menu(
         return Rect::default();
     }
     let screen = frame.area();
-    let anchor = if open.menu == menu::Menu::Shortcuts {
-        menu::Menu::Help
+    let x = if let Some(point) = open.anchor {
+        point.x
     } else {
-        open.menu
+        areas
+            .menu_buttons
+            .iter()
+            .find(|(menu, _)| *menu == open.menu)
+            .map_or(bar.x, |(_, rect)| rect.x)
     };
-    let x = areas
-        .menu_buttons
-        .iter()
-        .find(|(menu, _)| *menu == anchor)
-        .map_or(bar.x, |(_, rect)| rect.x);
-    let items = open.menu.items();
+    let items = &open.items;
     let width = items
         .iter()
-        .map(|item| item.label.width() + item.shortcut.width() + 9)
+        .map(|item| item.label.as_ref().width() + item.shortcut.as_ref().width() + 9)
         .max()
         .unwrap_or(24)
         .min(usize::from(screen.width)) as u16;
@@ -78,7 +77,7 @@ pub(super) fn draw_menu(
             }
             let checked = is_menu_checked(browser, tab, item.command);
             let check = if checked { "✓ " } else { "  " };
-            let shortcut = item.shortcut;
+            let shortcut = item.shortcut.as_ref();
             let shortcut_width = shortcut.width();
             let label_width = width.saturating_sub(shortcut_width + 4);
             let highlighted =
@@ -107,7 +106,7 @@ pub(super) fn draw_menu(
                             Style::default().fg(ACCENT).bg(TOOLBAR)
                         },
                     ),
-                    Span::styled(field(item.label, label_width), base_style),
+                    Span::styled(field(item.label.as_ref(), label_width), base_style),
                     Span::styled(format!(" {shortcut} "), shortcut_style),
                 ])
             } else {
@@ -120,7 +119,7 @@ pub(super) fn draw_menu(
                             Style::default().fg(ACCENT).bg(TOOLBAR)
                         },
                     ),
-                    Span::styled(field(item.label, width.saturating_sub(2)), base_style),
+                    Span::styled(field(item.label.as_ref(), width.saturating_sub(2)), base_style),
                 ])
             };
             ListItem::new(line)
@@ -133,6 +132,10 @@ fn is_menu_checked(browser: &Browser, tab: &crate::Tab, command: menu::Command) 
     use crossterm::event::{KeyCode, KeyModifiers};
     match command {
         menu::Command::SetView(mode) => tab.view_mode == mode,
+        menu::Command::SetDefaultView(mode) => browser.settings.default_view == mode,
+        menu::Command::ToggleDefaultIcons => browser.settings.show_icons,
+        menu::Command::ToggleDefaultInfo => browser.settings.show_info,
+        menu::Command::Plugin(_) | menu::Command::ReloadPlugins => false,
         menu::Command::ToggleIcons => browser.show_icons,
         menu::Command::SortBy(key) => tab.sort.key == key,
         menu::Command::ToggleDirsFirst => tab.sort.directories_first,
@@ -253,7 +256,7 @@ pub(super) fn draw_open_with(
         areas.app_open = open;
         areas.app_default = default;
         frame.render_widget(
-            Paragraph::new("Open (Enter)")
+            Paragraph::new("Open · Enter / double-click")
                 .centered()
                 .style(Style::default().bg(CHIP)),
             open,

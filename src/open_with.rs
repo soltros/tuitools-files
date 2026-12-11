@@ -1,11 +1,13 @@
 use std::{
     collections::HashSet,
     io,
+    process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
+    time::{Duration, Instant},
 };
 
-use gio::{AppInfo, AppLaunchContext, Cancellable, File, FileQueryInfoFlags, prelude::*};
+use gio::{AppInfo, Cancellable, File, FileQueryInfoFlags, prelude::*};
 
 use crate::listing::Location;
 
@@ -25,6 +27,7 @@ pub(crate) struct Picker {
     pub names: Vec<String>,
     pub selection: usize,
     pub launching: bool,
+    last_click: Option<(usize, Instant)>,
     choice: Sender<(usize, Action)>,
     updates: Receiver<Update>,
     cancel: Cancellable,
@@ -48,6 +51,7 @@ impl Picker {
             names: Vec::new(),
             selection: 0,
             launching: false,
+            last_click: None,
             choice,
             updates,
             cancel,
@@ -77,6 +81,22 @@ impl Picker {
                 .send((self.selection, action))
                 .map_err(io::Error::other)?;
             self.launching = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn click_item(&mut self, index: usize) -> io::Result<()> {
+        if self.launching || index >= self.names.len() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let double_click = self.last_click.is_some_and(|(previous, at)| {
+            previous == index && now.duration_since(at) <= Duration::from_millis(500)
+        });
+        self.selection = index;
+        self.last_click = Some((index, now));
+        if double_click {
+            self.choose(Action::Open)?;
         }
         Ok(())
     }
@@ -172,11 +192,11 @@ fn choose(
     let (index, action) = selection.recv().ok()?;
     let app = apps.get(index)?;
     let message = match action {
-        Action::Open => app
-            .launch(&[file], AppLaunchContext::NONE)
+        Action::Open => launch_app(app, location)
             .map(|()| format!("Opened with {}", app.display_name())),
         Action::SetDefault => app
             .set_as_default_for_type(&mime)
+            .map_err(io::Error::other)
             .map(|()| format!("Default for {mime}: {}", app.display_name())),
     };
     Some(
@@ -184,4 +204,23 @@ fn choose(
             .map(|text| text.replace(char::is_control, "�"))
             .map_err(io::Error::other),
     )
+}
+
+fn launch_app(app: &AppInfo, location: &Location) -> io::Result<()> {
+    let id = app
+        .id()
+        .ok_or_else(|| io::Error::other("Selected application has no desktop file ID"))?;
+    let status = Command::new("gio")
+        .arg("launch")
+        .arg(id.as_str())
+        .arg(location.argument())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("gio launch failed ({status})")))
+    }
 }

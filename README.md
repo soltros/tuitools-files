@@ -26,7 +26,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Input | Action |
 | --- | --- |
 | Up, Down, PageUp, PageDown, Home, End | Move the selection |
-| File → Open With, or right-click a file → Open With | Choose a desktop app for the focused file. Click Open or press Enter to open it. Click Set Default or press D to save the desktop-wide default for that file type |
+| File → Open With, or right-click a file → Open With | Choose a desktop app for the focused file. Double-click an app or click Open / press Enter to open it. Click Set Default or press D to save the desktop-wide default for that file type |
 | Click a file or folder | Select the item |
 | Click blank space in the file pane | Clear the selection |
 | Double-click a file or folder | Open it |
@@ -42,7 +42,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Esc in search results | Return to the folder |
 | Right-click a file, folder, or empty space | Open a context menu for that part of the file pane |
 | Shift+F10 | Open the context menu for the focused item |
-| Click a menu or press F10 | Open the menu bar. Use arrows and Enter to choose an action |
+| Click File, Edit, View, Go, Bookmarks, Plugins, or Help; press F10 for File | Open a styled menu. Hover across menu labels to switch menus; use arrows and Enter or click an item |
 | F9 or Space or View → Toggle Info | Toggle the Info & Quick Preview sidebar (MIME type, owner, permissions, text or folder preview) |
 | F2 | Rename the focused item, or open the interactive Bulk Rename dialog when multiple local items are selected |
 | Ctrl+Z or Edit → Undo | Undo the last local rename, bulk rename, new file/folder, or symlink |
@@ -90,9 +90,31 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Esc while a folder is loading | Cancel the load |
 | Q or Esc | Quit |
 
-The View menu contains the display and panel controls. The browser opens with one file pane in the saved default view (Icons on first launch), with blue Nerd Font folder glyphs and filenames underneath. Use View → Set current view as default to save the current view. The default view and icon/info visibility preferences are stored in `~/.config/tuitools/tf_files.json`. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Toggle Info for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view renders Nerd Font glyphs at pixel resolution in Ghostty and Kitty using the Kitty graphics protocol, and in Foot using Sixel when terminal dimensions are available. Other terminals use larger character-cell tiles drawn from the same font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
+The View menu contains the display and panel controls. The browser opens with one file pane in the saved default view (Icons on first launch), with blue Nerd Font folder glyphs and filenames underneath. Use View → Default view and Default visibility to change saved preferences in `~/.config/tuitools/tf_files.json`. F3 shows a second pane when the terminal is wide enough. Details view shows size, UTC modification date, and Unix permissions when there is room. Toggle Info for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for the file, folder, sidebar, and toolbar glyphs. Icons view renders Nerd Font glyphs at pixel resolution in Ghostty and Kitty using the Kitty graphics protocol, and in Foot using Sixel when terminal dimensions are available. Other terminals use larger character-cell tiles drawn from the same font. On Linux, Fontconfig locates the font. If the font is unavailable, tiles use normal-sized terminal glyphs. Labels keep their usual size.
 
 The embedded shell starts in the current folder and stays running when hidden. Each tab has its own session and shell directory. Local transfers use GNU coreutils and skip destination name conflicts. Trash, Devices, and network browsing use GVfs on the desktop D-Bus session. Removable-drive discovery on Arch typically uses the UDisks2 volume monitor. Files imports GTK bookmarks on first use and saves changes in its own XDG configuration directory. Install the GVfs backend for the protocol you use. When a share needs mounting, Files asks GVfs to connect and displays username, domain, password, or server-choice prompts in the app. Passwords are masked and Files asks GVfs not to save them. Copy supports files and folders on accessible shares. Cut uses the backend’s move support. Some backends cannot move folders across filesystems. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
+
+## Plugins
+
+Plugins are standalone executables grouped by directory. Install each plugin under
+`~/.local/share/tuitools/tf/plugins/<plugin-id>/` with a `plugin.toml` manifest
+and an executable command file. Plugins appear in the Plugins menu and in file
+context menus. Choose **Plugins → Reload plugins** to discover additions without
+restarting Files.
+
+```toml
+api = 1
+id = "example"
+name = "Example action"
+command = "run"
+```
+
+TF executes the command directly, without a shell. It passes selected paths as
+arguments after `--`; if nothing is selected, it passes the current location.
+The process receives `TF_PLUGIN_API=1`, `TF_PLUGIN_ID`, and
+`TF_CURRENT_LOCATION`; local folders also set `TF_CURRENT_DIR`. Successful
+stdout is shown in the status bar, while a nonzero exit displays stderr. See
+[`examples/plugins/hello`](examples/plugins/hello) for a minimal plugin.
 
 ## Desktop integration
 

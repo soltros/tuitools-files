@@ -1,0 +1,4 @@
+api = 1
+id = "hello"
+name = "Hello from plugin"
+command = "run"
