@@ -434,6 +434,7 @@ struct Browser {
     split: Option<Split>,
     show_info: bool,
     show_icons: bool,
+    settings: settings::Settings,
     menu: Option<menu::Open>,
     open_with: Option<open_with::Picker>,
     bulk_rename: Option<ops::BulkRename>,
@@ -469,6 +470,7 @@ impl Browser {
     }
 
     fn start(target: Location, reveal: BTreeSet<OsString>, show_hidden: bool) -> io::Result<Self> {
+        let settings = settings::Settings::load();
         let mut places = Vec::new();
         if let Some(home) = env::home_dir() {
             places.push(("Home", home.clone()));
@@ -497,6 +499,7 @@ impl Browser {
             Location::Remote(_) => env::current_dir()?,
         };
         let mut tab = Tab::new(directory, Vec::new(), show_hidden);
+        tab.view_mode = settings.default_view;
         tab.listing = Some(listing::Job::start(target, action, show_hidden)?);
         let (bookmarks, status, status_tone) = match bookmarks::load() {
             Ok(bookmarks) => (bookmarks, None, StatusTone::Info),
@@ -510,8 +513,9 @@ impl Browser {
             tabs: vec![tab],
             active: 0,
             split: None,
-            show_info: false,
-            show_icons: true,
+            show_info: settings.show_info,
+            show_icons: settings.show_icons,
+            settings,
             menu: None,
             open_with: None,
             bulk_rename: None,
@@ -1602,6 +1606,20 @@ impl Browser {
         self.set_status(StatusTone::Info, format!("View: {}", mode.label()));
     }
 
+    fn save_settings(&mut self) {
+        self.settings.show_icons = self.show_icons;
+        self.settings.show_info = self.show_info;
+        if let Err(error) = self.settings.save() {
+            self.set_status(StatusTone::Error, format!("Could not save settings: {error}"));
+        }
+    }
+
+    fn set_default_view(&mut self) {
+        self.settings.default_view = self.tabs[self.active].view_mode;
+        self.save_settings();
+        self.set_status(StatusTone::Success, format!("Default view: {}", self.settings.default_view.label()));
+    }
+
     fn sort_by(&mut self, key: sort::SortKey) {
         let tab = &mut self.tabs[self.active];
         tab.sort.select_column(key);
@@ -2268,7 +2286,10 @@ impl Browser {
             ))?,
             menu::Command::Trash => self.open_trash()?,
             menu::Command::Shortcuts => self.menu = Some(menu::Open::new(menu::Menu::Shortcuts)),
-            menu::Command::ShowInfo => self.show_info = true,
+            menu::Command::ShowInfo => {
+                self.show_info = true;
+                self.save_settings();
+            }
             menu::Command::OpenWith => self.choose_application()?,
             menu::Command::ConnectServer => self.open_connect_dialog(),
             menu::Command::NewFile => {
@@ -2296,8 +2317,10 @@ impl Browser {
             menu::Command::CopyToOtherPane => self.transfer_to_other_pane(Mode::Copy)?,
             menu::Command::MoveToOtherPane => self.transfer_to_other_pane(Mode::Move)?,
             menu::Command::SetView(mode) => self.set_view_mode(mode),
+            menu::Command::SetDefaultView => self.set_default_view(),
             menu::Command::ToggleIcons => {
                 self.show_icons = !self.show_icons;
+                self.save_settings();
                 self.set_status(
                     StatusTone::Info,
                     if self.show_icons {
@@ -2606,6 +2629,7 @@ impl Browser {
             (KeyCode::Char('5'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Columns),
             (KeyCode::Char('i' | 'I'), KeyModifiers::ALT) => {
                 self.show_icons = !self.show_icons;
+                self.save_settings();
                 self.set_status(
                     StatusTone::Info,
                     if self.show_icons {
@@ -2636,6 +2660,7 @@ impl Browser {
             (KeyCode::F(3), _) => self.toggle_split()?,
             (KeyCode::F(9), _) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
                 self.show_info = !self.show_info;
+                self.save_settings();
                 if !self.show_info
                     && self.tabs[self.active].view_mode != sort::ViewMode::Columns
                 {
@@ -2867,6 +2892,12 @@ impl Browser {
         }
         if let Some(picker) = &mut self.open_with {
             match mouse.kind {
+                MouseEventKind::Moved if areas.app_items.contains(point) => {
+                    let index = areas.app_first + usize::from(point.y - areas.app_items.y);
+                    if !picker.launching && index < picker.names.len() {
+                        picker.selection = index;
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) if areas.app_items.contains(point) => {
                     let index = areas.app_first + usize::from(point.y - areas.app_items.y);
                     if !picker.launching && index < picker.names.len() {
@@ -2889,6 +2920,28 @@ impl Browser {
                     picker.move_selection(3)
                 }
                 _ => {}
+            }
+            return Ok(false);
+        }
+        if mouse.kind == MouseEventKind::Moved {
+            if self.menu.is_some() {
+                if let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point)) {
+                    let menu = *menu;
+                    if self.menu.as_ref().is_some_and(|open| open.menu != menu) {
+                        self.menu = Some(menu::Open::new(menu));
+                        return Ok(false);
+                    }
+                }
+                if areas.menu_items.contains(point) {
+                    let row = areas.menu_first + usize::from(point.y - areas.menu_items.y);
+                    if let Some(open) = &mut self.menu
+                        && open.menu.items().get(row).is_some_and(|item| {
+                            !matches!(item.command, menu::Command::Separator | menu::Command::Text)
+                        })
+                    {
+                        open.selection = row;
+                    }
+                }
             }
             return Ok(false);
         }
@@ -3125,6 +3178,7 @@ mod search;
 mod shell;
 mod sixel;
 mod sort;
+mod settings;
 mod transfer;
 mod trash;
 use listing::Location;

@@ -1712,20 +1712,6 @@ fn draw_toolbar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut Ar
     } else {
         "\u{f115}"
     };
-    if address.width >= 12 {
-        let label_width = segments.as_ref().map_or_else(
-            || text.width(),
-            |segments| {
-                segments.iter().map(|(name, _)| name.width()).sum::<usize>()
-                    + (segments.len() - 1) * 3
-            },
-        );
-        address = center_address(
-            address,
-            area,
-            u16::try_from(label_width + 7).unwrap_or(u16::MAX),
-        );
-    }
     areas.address = address;
     if let Some(segments) = segments {
         if !address.is_empty() {
@@ -2889,8 +2875,8 @@ mod tests {
             assert_eq!(cell[(button.x + 1, button.y)].symbol(), glyph);
         }
         assert_eq!(areas.search_button.width, " Search…".width() as u16 + 4);
-        let address_center = areas.address.x * 2 + areas.address.width;
-        assert!(address_center.abs_diff(78) <= 1);
+        assert_eq!(areas.address.x, areas.navigation[2].right() + 1);
+        assert_eq!(areas.address.right(), areas.search_button.x - 1);
         let search: String = (areas.search_button.x..areas.search_button.right())
             .map(|x| cell[(x, areas.search_button.y)].symbol())
             .collect();

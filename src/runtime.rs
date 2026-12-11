@@ -121,10 +121,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         let result = match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => browser.key(key),
             Event::Mouse(mouse)
-                if !matches!(
-                    mouse.kind,
-                    MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
-                ) =>
+                if !matches!(mouse.kind, MouseEventKind::Up(_) | MouseEventKind::Drag(_)) =>
             {
                 browser.mouse(mouse, &areas)
             }
