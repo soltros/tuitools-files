@@ -59,6 +59,7 @@ pub(crate) struct Areas {
     pub address: Rect,
     pub breadcrumbs: Vec<(Rect, crate::listing::Location)>,
     pub menu_buttons: Vec<(crate::menu::Menu, Rect)>,
+    pub menu_toggle: Rect,
     pub menu_items: Rect,
     pub menu_first: usize,
     pub app_dialog: Rect,
@@ -1727,7 +1728,30 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, browser: &Browser, areas: &mut A
         return;
     }
     frame.render_widget(Block::new().style(Style::default().bg(TOOLBAR)), area);
-    let mut x = area.x.saturating_add(1);
+    let toggle_width = if area.width >= 14 { 10 } else { 3 };
+    let toggle = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        toggle_width,
+        area.height,
+    );
+    areas.menu_toggle = toggle;
+    let glyph = if browser.settings.show_menu_bar {
+        "‹ Menus"
+    } else {
+        "› Menus"
+    };
+    let surface = pill_surface(frame, toggle, CHIP, TOOLBAR);
+    frame.render_widget(
+        Paragraph::new(glyph)
+            .style(Style::default().fg(ACCENT).bg(CHIP).add_modifier(Modifier::BOLD))
+            .centered(),
+        surface,
+    );
+    if !browser.settings.show_menu_bar {
+        return;
+    }
+    let mut x = toggle.right().saturating_add(1);
     for (menu, label) in crate::menu::BAR {
         let width = (label.width() + 4) as u16;
         if x.saturating_add(width) > area.right() {

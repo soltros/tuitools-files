@@ -7,6 +7,7 @@ pub(crate) struct Settings {
     pub default_view: ViewMode,
     pub show_icons: bool,
     pub show_info: bool,
+    pub show_menu_bar: bool,
 }
 
 impl Default for Settings {
@@ -15,6 +16,7 @@ impl Default for Settings {
             default_view: ViewMode::Icons,
             show_icons: true,
             show_info: false,
+            show_menu_bar: false,
         }
     }
 }
@@ -43,6 +45,9 @@ impl Settings {
         if let Some(value) = bool_value(&text, "show_info") {
             settings.show_info = value;
         }
+        if let Some(value) = bool_value(&text, "show_menu_bar") {
+            settings.show_menu_bar = value;
+        }
         settings
     }
 
@@ -52,10 +57,11 @@ impl Settings {
         fs::create_dir_all(parent)?;
         let temporary = parent.join("tf_files.json.tmp");
         let contents = format!(
-            "{{\n  \"default_view\": \"{}\",\n  \"show_icons\": {},\n  \"show_info\": {}\n}}\n",
+            "{{\n  \"default_view\": \"{}\",\n  \"show_icons\": {},\n  \"show_info\": {},\n  \"show_menu_bar\": {}\n}}\n",
             self.default_view.label(),
             self.show_icons,
-            self.show_info
+            self.show_info,
+            self.show_menu_bar
         );
         fs::write(&temporary, contents)?;
         fs::rename(temporary, path)

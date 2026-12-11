@@ -3058,6 +3058,14 @@ impl Browser {
             return Ok(false);
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            if areas.menu_toggle.contains(point) {
+                self.settings.show_menu_bar = !self.settings.show_menu_bar;
+                if !self.settings.show_menu_bar {
+                    self.menu = None;
+                }
+                self.save_settings();
+                return Ok(false);
+            }
             if let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point)) {
                 self.toggle_menu(*menu);
                 return Ok(false);
