@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+command -v gio >/dev/null 2>&1 || {
+    echo "Install GIO and the relevant GVfs backend to download remote files." >&2
+    exit 127
+}
+command -v python3 >/dev/null 2>&1 || {
+    echo "Install Python 3 to use this plugin." >&2
+    exit 127
+}
+
+plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$plugin_dir/remote_copy.py" download "$@"

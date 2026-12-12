@@ -12,6 +12,8 @@ pub(crate) enum ViewMode {
     Compact,
     Plain,
     Columns,
+    List,
+    Gallery,
 }
 
 impl ViewMode {
@@ -22,6 +24,8 @@ impl ViewMode {
             Self::Compact => "Compact",
             Self::Plain => "Plain",
             Self::Columns => "Columns",
+            Self::List => "List",
+            Self::Gallery => "Gallery",
         }
     }
 
@@ -31,7 +35,9 @@ impl ViewMode {
             Self::Details => Self::Compact,
             Self::Compact => Self::Plain,
             Self::Plain => Self::Columns,
-            Self::Columns => Self::Icons,
+            Self::Columns => Self::List,
+            Self::List => Self::Gallery,
+            Self::Gallery => Self::Icons,
         }
     }
 }

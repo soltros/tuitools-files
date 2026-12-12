@@ -1,0 +1,6 @@
+api = 1
+id = "download-to-downloads"
+name = "Download to Downloads…"
+command = "run"
+context_menu = true
+remote_only = true

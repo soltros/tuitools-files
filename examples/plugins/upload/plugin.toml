@@ -1,0 +1,6 @@
+api = 1
+id = "upload-to-remote"
+name = "Upload to remote location…"
+command = "run"
+context_menu = true
+local_only = true

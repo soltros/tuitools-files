@@ -1,0 +1,6 @@
+api = 1
+id = "scp-selected"
+name = "SCP selected items…"
+command = "run"
+context_menu = true
+local_only = true

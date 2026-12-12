@@ -12,7 +12,9 @@ pub(crate) enum Menu {
     View,
     Go,
     Bookmarks,
+    Places,
     Plugins,
+    PluginManager,
     Help,
     Shortcuts,
     Context(Context),
@@ -35,6 +37,7 @@ pub(crate) enum Command {
     Network,
     ConnectServer,
     Trash,
+    TrashSelection,
     Shortcuts,
     Text,
     Separator,
@@ -57,6 +60,10 @@ pub(crate) enum Command {
     SetDefaultView(ViewMode),
     ToggleDefaultIcons,
     ToggleDefaultInfo,
+    ToggleMenuBar,
+    TogglePlaces,
+    OpenBookmark(usize),
+    GoToPlace(usize),
     ToggleIcons,
     SortBy(SortKey),
     ToggleSortOrder,
@@ -64,6 +71,8 @@ pub(crate) enum Command {
     StartFilter,
     Plugin(usize),
     ReloadPlugins,
+    ManagePlugins,
+    TogglePlugin(usize),
 }
 
 #[derive(Clone)]
@@ -99,6 +108,14 @@ const fn item(label: &'static str, shortcut: &'static str, command: Command) -> 
     }
 }
 
+fn item_owned(label: &str, command: Command) -> Item {
+    Item {
+        label: Cow::Owned(label.to_owned()),
+        shortcut: Cow::Borrowed(""),
+        command,
+    }
+}
+
 const fn sep() -> Item {
     Item {
         label: Cow::Borrowed(""),
@@ -107,12 +124,13 @@ const fn sep() -> Item {
     }
 }
 
-pub(crate) const BAR: [(Menu, &str); 7] = [
+pub(crate) const BAR: [(Menu, &str); 8] = [
     (Menu::File, "File"),
     (Menu::Edit, "Edit"),
     (Menu::View, "View"),
     (Menu::Go, "Go"),
     (Menu::Bookmarks, "Bookmarks"),
+    (Menu::Places, "Places"),
     (Menu::Plugins, "Plugins"),
     (Menu::Help, "Help"),
 ];
@@ -144,8 +162,8 @@ const EDIT_ITEMS: &[Item] = &[
     item("Copy path", "Ctrl+Shift+C", Command::CopyPath),
     item("Create symlink…", "", Command::CreateSymlink),
     sep(),
-    item("Copy to other pane", "", Command::CopyToOtherPane),
-    item("Move to other pane", "", Command::MoveToOtherPane),
+    item("Copy to other pane", "F5", Command::CopyToOtherPane),
+    item("Move to other pane", "F6", Command::MoveToOtherPane),
     sep(),
     key("Select all", "Ctrl+A", Char('a'), CTRL),
     item("Invert selection", "", Command::InvertSelection),
@@ -153,12 +171,15 @@ const EDIT_ITEMS: &[Item] = &[
     sep(),
     key("Rename / Bulk rename", "F2", F(2), NONE),
     item("Bulk rename…", "", Command::BulkRename),
-    key("Move to Trash", "Delete", Delete, NONE),
+    item("Move to Trash", "F8 / Delete", Command::TrashSelection),
     key("Delete permanently…", "Shift+Delete", Delete, SHIFT),
     key("Restore from Trash", "R", Char('r'), NONE),
 ];
 
 const VIEW_ITEMS: &[Item] = &[
+    item("Hide menu bar", "Ctrl+Shift+M", Command::ToggleMenuBar),
+    item("Toggle Places sidebar", "Ctrl+B", Command::TogglePlaces),
+    sep(),
     item("Icons", "Alt+1", Command::SetView(ViewMode::Icons)),
     item("Details", "Alt+2", Command::SetView(ViewMode::Details)),
     item("Compact", "Alt+3", Command::SetView(ViewMode::Compact)),
@@ -172,6 +193,8 @@ const VIEW_ITEMS: &[Item] = &[
         "Alt+5",
         Command::SetView(ViewMode::Columns),
     ),
+    item("List", "Alt+6", Command::SetView(ViewMode::List)),
+    item("Gallery", "Alt+7", Command::SetView(ViewMode::Gallery)),
     sep(),
     item(
         "Default view: Icons",
@@ -198,6 +221,12 @@ const VIEW_ITEMS: &[Item] = &[
         "",
         Command::SetDefaultView(ViewMode::Columns),
     ),
+    item("Default view: List", "", Command::SetDefaultView(ViewMode::List)),
+    item(
+        "Default view: Gallery",
+        "",
+        Command::SetDefaultView(ViewMode::Gallery),
+    ),
     item("Default: Show icons", "", Command::ToggleDefaultIcons),
     item("Default: Show Info", "", Command::ToggleDefaultInfo),
     sep(),
@@ -213,9 +242,9 @@ const VIEW_ITEMS: &[Item] = &[
     item("Folders first", "", Command::ToggleDirsFirst),
     sep(),
     key("Toggle Info", "F9", F(9), NONE),
-    key("Toggle Split", "F3", F(3), NONE),
+    key("Maximize / restore active panel", "F3", F(3), NONE),
     key("Toggle Terminal", "F4", F(4), NONE),
-    key("Refresh", "F5", F(5), NONE),
+    key("Refresh", "Ctrl+R", Char('r'), CTRL),
 ];
 
 const GO_ITEMS: &[Item] = &[
@@ -237,12 +266,18 @@ const BOOKMARKS_ITEMS: &[Item] = &[
     key("Remove current bookmark", "Alt+D", Char('d'), ALT),
 ];
 
-const HELP_ITEMS: &[Item] = &[item("Keyboard shortcuts", "", Command::Shortcuts)];
+const PLACES_ITEMS: &[Item] = &[];
 
-const PLUGINS_ITEMS: &[Item] = &[item("Reload plugins", "", Command::ReloadPlugins)];
+const HELP_ITEMS: &[Item] = &[item("Keyboard shortcuts", "F1", Command::Shortcuts)];
+
+const PLUGINS_ITEMS: &[Item] = &[
+    item("Manage plugins…", "", Command::ManagePlugins),
+    item("Reload plugins", "", Command::ReloadPlugins),
+];
+const PLUGIN_MANAGER_ITEMS: &[Item] = &[];
 
 const SHORTCUTS_ITEMS: &[Item] = &[
-    item("Views (Icons/Det/Cmp/Plain/Col)", "Alt+1..5", Command::Text),
+    item("Views (Icons/Det/Cmp/Plain/Col/List/Gallery)", "Alt+1..7", Command::Text),
     item("Toggle icons on/off", "Alt+I", Command::Text),
     item("Quick filter folder", "/", Command::Text),
     item("Cycle sort / Reverse", "Alt+S / Alt+R", Command::Text),
@@ -250,10 +285,12 @@ const SHORTCUTS_ITEMS: &[Item] = &[
     item("Undo last action", "Ctrl+Z", Command::Text),
     item("Rename / Bulk rename", "F2", Command::Text),
     item("Quick Info preview", "Space / F9", Command::Text),
-    item("Split / Terminal / Focus", "F3 / F4 / F6", Command::Text),
+    item("Panels / Shell / Copy / Move", "F3 / F4 / F5 / F6", Command::Text),
+    item("Places sidebar", "Ctrl+B", Command::Text),
     item("Switch tabs", "Ctrl+PgUp/Dn", Command::Text),
     item("Connect to Server", "Ctrl+K", Command::Text),
     item("Open menu / Context", "F10 / Shift+F10", Command::Text),
+    item("Show / hide menus", "Ctrl+Shift+M", Command::Text),
 ];
 
 const LOCAL_ITEM: &[Item] = &[
@@ -303,7 +340,7 @@ const LOCAL_FOLDER: &[Item] = &[
     item("Open in Terminal", "F4", Command::OpenTerminalHere),
     item("Filter folder", "/", Command::StartFilter),
     key("Search files", "Ctrl+F", Char('f'), CTRL),
-    key("Refresh", "F5", F(5), NONE),
+    key("Refresh", "Ctrl+R", Char('r'), CTRL),
 ];
 
 const REMOTE_FOLDER: &[Item] = &[
@@ -311,12 +348,12 @@ const REMOTE_FOLDER: &[Item] = &[
     item("New empty file…", "", Command::NewFile),
     key("Paste", "Ctrl+V", Char('v'), CTRL),
     item("Copy address", "Ctrl+Shift+C", Command::CopyPath),
-    key("Refresh", "F5", F(5), NONE),
+    key("Refresh", "Ctrl+R", Char('r'), CTRL),
 ];
 
 const TRASH_FOLDER: &[Item] = &[
     key("Empty Trash…", "E", Char('e'), NONE),
-    key("Refresh", "F5", F(5), NONE),
+    key("Refresh", "Ctrl+R", Char('r'), CTRL),
 ];
 
 impl Menu {
@@ -326,6 +363,7 @@ impl Menu {
             'v' => Some(Self::View),
             'g' => Some(Self::Go),
             'b' => Some(Self::Bookmarks),
+            'l' => Some(Self::Places),
             'p' => Some(Self::Plugins),
             'h' => Some(Self::Help),
             _ => None,
@@ -347,7 +385,9 @@ impl Menu {
             Self::View => VIEW_ITEMS,
             Self::Go => GO_ITEMS,
             Self::Bookmarks => BOOKMARKS_ITEMS,
+            Self::Places => PLACES_ITEMS,
             Self::Plugins => PLUGINS_ITEMS,
+            Self::PluginManager => PLUGIN_MANAGER_ITEMS,
             Self::Help => HELP_ITEMS,
             Self::Shortcuts => SHORTCUTS_ITEMS,
             Self::Context(context) => match context {
@@ -368,17 +408,40 @@ pub(crate) struct Open {
     pub anchor: Option<Position>,
     pub items: Vec<Item>,
     plugins: Vec<crate::plugins::Plugin>,
+    bookmarks: Vec<crate::bookmarks::Bookmark>,
+    places: Vec<(&'static str, std::path::PathBuf)>,
 }
 
 impl Open {
     pub(crate) fn new(menu: Menu, plugins: &[crate::plugins::Plugin]) -> Self {
         let mut items = menu.items().to_vec();
+        let plugin_items: Vec<_> = plugins
+            .iter()
+            .enumerate()
+            .filter(|(_, plugin)| {
+                plugin.enabled
+                    && (menu == Menu::Plugins
+                        || (plugin.context_menu
+                            && match menu {
+                                Menu::Context(Context::RemoteItem | Context::RemoteFolder) => {
+                                    !plugin.local_only
+                                }
+                                Menu::Context(Context::LocalItem | Context::LocalFolder) => {
+                                    !plugin.remote_only
+                                }
+                                Menu::Context(Context::TrashedItem | Context::TrashFolder) => {
+                                    false
+                                }
+                                _ => false,
+                            }))
+            })
+            .collect();
         let include_plugins = matches!(menu, Menu::Plugins | Menu::Context(_));
-        if include_plugins && !plugins.is_empty() {
+        if include_plugins && !plugin_items.is_empty() {
             if menu != Menu::Plugins {
                 items.push(sep());
             }
-            for (index, plugin) in plugins.iter().enumerate() {
+            for (index, plugin) in plugin_items {
                 items.push(Item {
                     label: Cow::Owned(format!("{}", plugin.name)),
                     shortcut: Cow::Borrowed(""),
@@ -392,6 +455,66 @@ impl Open {
             anchor: None,
             items,
             plugins: plugins.to_vec(),
+            bookmarks: Vec::new(),
+            places: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_locations(
+        menu: Menu,
+        plugins: &[crate::plugins::Plugin],
+        bookmarks: &[crate::bookmarks::Bookmark],
+        places: &[(&'static str, std::path::PathBuf)],
+    ) -> Self {
+        let mut open = Self::new(menu, plugins);
+        open.bookmarks = bookmarks.to_vec();
+        open.places = places.to_vec();
+        match menu {
+            Menu::Bookmarks if !bookmarks.is_empty() => {
+                open.items.push(sep());
+                open.items.extend(bookmarks.iter().enumerate().map(|(index, bookmark)| {
+                    item_owned(&bookmark.title, Command::OpenBookmark(index))
+                }));
+            }
+            Menu::Places => {
+                open.items.extend(
+                    places
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (name, _))| *name != "File System")
+                        .map(|(index, (name, _))| item(*name, "", Command::GoToPlace(index))),
+                );
+            }
+            _ => {}
+        }
+        open
+    }
+
+    pub(crate) fn plugin_manager(plugins: &[crate::plugins::Plugin]) -> Self {
+        let mut items: Vec<_> = plugins
+            .iter()
+            .enumerate()
+            .map(|(index, plugin)| Item {
+                label: Cow::Owned(format!(
+                    "{}  {}",
+                    if plugin.enabled { "Enabled" } else { "Disabled" },
+                    plugin.name
+                )),
+                shortcut: Cow::Borrowed(""),
+                command: Command::TogglePlugin(index),
+            })
+            .collect();
+        if items.is_empty() {
+            items.push(item("No plugins found", "", Command::Text));
+        }
+        Self {
+            menu: Menu::PluginManager,
+            selection: 0,
+            anchor: None,
+            items,
+            plugins: plugins.to_vec(),
+            bookmarks: Vec::new(),
+            places: Vec::new(),
         }
     }
 
@@ -399,10 +522,20 @@ impl Open {
         let items = &self.items;
         match key.code {
             KeyCode::Left if BAR.iter().any(|(menu, _)| *menu == self.menu) => {
-                *self = Self::new(self.menu.neighbor(-1), &self.plugins)
+                *self = Self::with_locations(
+                    self.menu.neighbor(-1),
+                    &self.plugins,
+                    &self.bookmarks,
+                    &self.places,
+                )
             }
             KeyCode::Right if BAR.iter().any(|(menu, _)| *menu == self.menu) => {
-                *self = Self::new(self.menu.neighbor(1), &self.plugins)
+                *self = Self::with_locations(
+                    self.menu.neighbor(1),
+                    &self.plugins,
+                    &self.bookmarks,
+                    &self.places,
+                )
             }
             KeyCode::Up => {
                 let mut next = self.selection;

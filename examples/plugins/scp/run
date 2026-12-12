@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+if [ "${1-}" = "--" ]; then
+    shift
+fi
+if [ "$#" -eq 0 ]; then
+    echo "Select one or more files or folders first." >&2
+    exit 2
+fi
+for source do
+    case "$source" in
+        *://*) echo "SCP requires local source paths; this item is a URI: $source" >&2; exit 2 ;;
+    esac
+done
+command -v scp >/dev/null 2>&1 || {
+    echo "Install OpenSSH client (scp) to use this plugin." >&2
+    exit 127
+}
+command -v zenity >/dev/null 2>&1 || {
+    echo "Install zenity to choose an SCP destination." >&2
+    exit 127
+}
+
+destination=$(zenity --entry \
+    --title="SCP selected items" \
+    --text="Destination folder or user@host:/path" \
+    --entry-text="" 2>/dev/null) || {
+    echo "SCP cancelled."
+    exit 0
+}
+if [ -z "$destination" ]; then
+    echo "Choose a destination first." >&2
+    exit 2
+fi
+
+total=$#
+index=0
+for source do
+    index=$((index + 1))
+    printf 'Sending %s (%s/%s)\n' "${source##*/}" "$index" "$total"
+    scp -rp -- "$source" "$destination"
+done
+printf 'SCP completed: sent %s item(s)\n' "$total"

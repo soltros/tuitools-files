@@ -1,0 +1,5 @@
+api = 1
+id = "network-drive"
+name = "Connect to network drive…"
+command = "run"
+context_menu = false

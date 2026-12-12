@@ -31,7 +31,10 @@ pub(super) fn draw_menu(
         areas
             .menu_buttons
             .iter()
-            .find(|(menu, _)| *menu == open.menu)
+            .find(|(menu, _)| {
+                *menu == open.menu
+                    || (open.menu == menu::Menu::PluginManager && *menu == menu::Menu::Plugins)
+            })
             .map_or(bar.x, |(_, rect)| rect.x)
     };
     let items = &open.items;

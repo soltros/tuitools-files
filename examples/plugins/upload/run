@@ -1,0 +1,65 @@
+#!/bin/bash
+set -eu
+
+for command in gio python3 zenity; do
+    command -v "$command" >/dev/null 2>&1 || {
+        echo "Install $command to use the remote upload plugin." >&2
+        exit 127
+    }
+done
+
+plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/tuitools"
+recent_file="$state_dir/tf-upload-locations"
+mkdir -p "$state_dir"
+umask 077
+
+recent=()
+if [ -r "$recent_file" ]; then
+    while IFS= read -r location; do
+        [ -n "$location" ] && recent+=("$location")
+    done < "$recent_file"
+fi
+
+if [ "${#recent[@]}" -gt 0 ]; then
+    choice=$(zenity --list \
+        --title="Upload to remote location" \
+        --text="Choose a recent destination or select Enter a new location…" \
+        --column="Recent locations" \
+        --height=360 \
+        "${recent[@]}" "Enter a new location…" 2>/dev/null) || {
+        echo "Upload cancelled."
+        exit 0
+    }
+else
+    choice="Enter a new location…"
+fi
+
+if [ "$choice" = "Enter a new location…" ]; then
+    initial="${recent[0]-smb://}"
+    destination=$(zenity --entry \
+        --title="Upload to remote location" \
+        --text="Remote folder URI (for example smb://ubuntu-server/Files)" \
+        --entry-text="$initial" 2>/dev/null) || {
+        echo "Upload cancelled."
+        exit 0
+    }
+else
+    destination="$choice"
+fi
+
+python3 "$plugin_dir/remote_copy.py" upload "$destination" -- "$@"
+
+temporary="$recent_file.tmp"
+{
+    printf '%s\n' "$destination"
+    count=1
+    for location in "${recent[@]}"; do
+        [ "$location" = "$destination" ] && continue
+        [ "$count" -ge 10 ] && break
+        printf '%s\n' "$location"
+        count=$((count + 1))
+    done
+} > "$temporary"
+chmod 0600 "$temporary"
+mv -f "$temporary" "$recent_file"

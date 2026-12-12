@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+if [ "${1-}" = "--" ]; then
+    shift
+fi
+if [ "$#" -eq 0 ]; then
+    echo "Select one or more files or folders first." >&2
+    exit 2
+fi
+for source do
+    case "$source" in
+        *://*) echo "Rsync requires local source paths; this item is a URI: $source" >&2; exit 2 ;;
+    esac
+done
+command -v rsync >/dev/null 2>&1 || {
+    echo "Install rsync to use this plugin." >&2
+    exit 127
+}
+command -v zenity >/dev/null 2>&1 || {
+    echo "Install zenity to choose an rsync destination." >&2
+    exit 127
+}
+
+destination=$(zenity --entry \
+    --title="Rsync selected items" \
+    --text="Destination folder or user@host:/path" \
+    --entry-text="$HOME/" 2>/dev/null) || {
+    echo "Rsync cancelled."
+    exit 0
+}
+if [ -z "$destination" ]; then
+    echo "Choose a destination first." >&2
+    exit 2
+fi
+
+rsync -a --human-readable --info=progress2 --stats --protect-args -- "$@" "$destination"

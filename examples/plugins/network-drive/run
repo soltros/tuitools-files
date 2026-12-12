@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+
+command -v zenity >/dev/null 2>&1 || {
+    echo "Install zenity to enter a network drive address." >&2
+    exit 127
+}
+command -v xdg-terminal-exec >/dev/null 2>&1 || {
+    echo "Install xdg-terminal-exec to open network drives in the default terminal." >&2
+    exit 127
+}
+command -v tf >/dev/null 2>&1 || {
+    echo "Install TF first (the executable is named tf)." >&2
+    exit 127
+}
+
+uri=$(zenity --entry \
+    --title="Connect to network drive" \
+    --text="Server or share URI (no password; TF will prompt securely)" \
+    --entry-text="smb://" 2>/dev/null) || {
+    echo "Connection cancelled."
+    exit 0
+}
+case "$uri" in
+    smb://*|sftp://*|ssh://*|dav://*|davs://*|http://*|https://*|ftp://*|ftps://*|nfs://*) ;;
+    *) echo "Enter a supported network URI such as smb://server/share" >&2; exit 2 ;;
+esac
+# Credentials embedded in URIs can leak through process arguments and shell
+# history. Let TF's connection dialog request them instead.
+authority=${uri#*://}
+authority=${authority%%/*}
+case "$authority" in
+    *:*@*) echo "Remove the password from the URI; TF will prompt for credentials." >&2; exit 2 ;;
+esac
+
+if ! xdg-terminal-exec -- tf "$uri"; then
+    echo "Could not launch TF in the selected default terminal. Check that xdg-terminal-exec selects a terminal emulator with command execution support." >&2
+    exit 1
+fi
+echo "Opened the network location in a new TF window. Use Bookmarks → Add current folder to keep it."

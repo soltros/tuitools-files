@@ -33,7 +33,9 @@ pub(crate) fn start(browser: &mut Browser) -> io::Result<()> {
         DisableBracketedPaste
     );
     let terminal_cleanup = ratatui::try_restore();
-    result.and(mouse_cleanup).and(terminal_cleanup)
+    result
+        .and(mouse_cleanup)
+        .and(terminal_cleanup)
 }
 
 fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> {
@@ -109,6 +111,7 @@ fn run(terminal: &mut DefaultTerminal, browser: &mut Browser) -> io::Result<()> 
         let busy = browser.tabs.iter().any(|tab| {
             tab.listing.is_some() || tab.search.as_ref().is_some_and(|search| search.running())
         }) || browser.transfer.is_some()
+            || !browser.plugin_tasks.is_empty()
             || browser.has_recent_launch()
             || font_request.is_some()
             || browser.preview.pending()

@@ -321,7 +321,7 @@ impl Tab {
             return;
         }
         match self.view_mode {
-            sort::ViewMode::Icons => {
+            sort::ViewMode::Icons | sort::ViewMode::Gallery => {
                 let cols = self.tile_columns.max(1);
                 let total_rows = self.entries.len().div_ceil(cols);
                 let visible_rows = self.page_rows.max(1);
@@ -341,7 +341,11 @@ impl Tab {
                     .saturating_add_signed(delta)
                     .min(max_offset);
             }
-            sort::ViewMode::Details | sort::ViewMode::Plain | sort::ViewMode::Columns => {
+            sort::ViewMode::Details
+            | sort::ViewMode::Plain
+            | sort::ViewMode::Columns
+            | sort::ViewMode::List =>
+            {
                 let visible = self.page_rows.max(1);
                 let max_offset = self.entries.len().saturating_sub(visible);
                 let next = self
@@ -411,14 +415,14 @@ struct Input {
 impl Input {
     fn label(&self) -> &'static str {
         match self.action {
-            InputAction::Location => "Location (Tab completes)",
+            InputAction::Location => "Location",
             InputAction::NewFolder => "New folder",
             InputAction::NewFile => "New file",
             InputAction::Search => "Search filenames",
-            InputAction::SelectPattern => "Select by pattern (* or ?)",
+            InputAction::SelectPattern => "Select by pattern",
             InputAction::Rename(_) => "Rename",
             InputAction::CreateSymlink(_) => "Symbolic link name",
-            InputAction::Compress(_) => "Archive name (.tar.gz or .zip)",
+            InputAction::Compress(_) => "Archive name",
         }
     }
 }
@@ -432,7 +436,9 @@ struct Browser {
     tabs: Vec<Tab>,
     active: usize,
     split: Option<Split>,
+    maximize_panel: bool,
     show_info: bool,
+    show_places: bool,
     show_icons: bool,
     settings: settings::Settings,
     menu: Option<menu::Open>,
@@ -469,12 +475,20 @@ struct Browser {
 impl Browser {
     #[cfg(test)]
     fn new(directory: PathBuf) -> io::Result<Self> {
-        Self::start(Location::Local(directory), BTreeSet::new(), false)
+        let mut browser = Self::start(Location::Local(directory), BTreeSet::new(), false)?;
+        browser.split = None;
+        browser.maximize_panel = false;
+        browser.tabs.truncate(1);
+        browser.tabs[0].view_mode = sort::ViewMode::Icons;
+        Ok(browser)
     }
 
     fn start(target: Location, reveal: BTreeSet<OsString>, show_hidden: bool) -> io::Result<Self> {
         let settings = settings::Settings::load();
-        let (plugins, plugin_errors) = plugins::load_all();
+        let (mut plugins, plugin_errors) = plugins::load_all();
+        for plugin in &mut plugins {
+            plugin.enabled = !settings.disabled_plugins.contains(&plugin.id);
+        }
         let mut places = Vec::new();
         if let Some(home) = env::home_dir() {
             places.push(("Home", home.clone()));
@@ -519,11 +533,13 @@ impl Browser {
             status = Some(format!("Plugin load skipped: {error}"));
             status_tone = StatusTone::Error;
         }
-        Ok(Self {
+        let mut browser = Self {
             tabs: vec![tab],
             active: 0,
             split: None,
+            maximize_panel: false,
             show_info: settings.show_info,
+            show_places: settings.show_places,
             show_icons: settings.show_icons,
             settings,
             menu: None,
@@ -554,7 +570,9 @@ impl Browser {
             children: Vec::new(),
             last_click: None,
             manual_scroll: false,
-        })
+        };
+        browser.toggle_split()?;
+        Ok(browser)
     }
 
     fn set_status(&mut self, tone: StatusTone, message: impl Into<String>) {
@@ -613,12 +631,14 @@ impl Browser {
                 .map_or(self.active.min(self.tabs.len() - 2), |split| {
                     split.other - usize::from(split.other > self.active)
                 });
+            self.maximize_panel = false;
             self.tabs.remove(index);
             self.switch_tab(next);
         } else {
             if let Some(split) = &mut self.split {
                 if split.other == index {
                     self.split = None;
+                    self.maximize_panel = false;
                 } else if split.other > index {
                     split.other -= 1;
                 }
@@ -719,7 +739,9 @@ impl Browser {
     }
 
     fn toggle_split(&mut self) -> io::Result<()> {
-        if self.split.take().is_none() {
+        if self.split.is_some() {
+            self.maximize_panel = !self.maximize_panel;
+        } else {
             let other = if self.tabs.len() > 1 {
                 if self.active == 0 { 1 } else { self.active - 1 }
             } else {
@@ -731,6 +753,7 @@ impl Browser {
                 other,
                 active_left: true,
             });
+            self.maximize_panel = false;
         }
         Ok(())
     }
@@ -1622,6 +1645,7 @@ impl Browser {
     fn save_settings(&mut self) {
         self.settings.show_icons = self.show_icons;
         self.settings.show_info = self.show_info;
+        self.settings.show_places = self.show_places;
         if let Err(error) = self.settings.save() {
             self.set_status(StatusTone::Error, format!("Could not save settings: {error}"));
         }
@@ -2180,17 +2204,18 @@ impl Browser {
         }
         let row = usize::from(point.y - rows.y);
         let index = match tab.view_mode {
-            sort::ViewMode::Icons => {
+            sort::ViewMode::Icons | sort::ViewMode::Gallery => {
                 let x = usize::from(point.x - rows.x);
-                let tile_width = view::tile_width(rows);
+                let tile_width = view::tile_width(rows, tab.view_mode);
+                let tile_height = view::tile_height(tab.view_mode);
                 if (tile_width > 1 && x % tile_width == tile_width - 1)
-                    || row % view::TILE_HEIGHT == view::TILE_HEIGHT - 1
+                    || row % tile_height == tile_height - 1
                 {
                     return None;
                 }
                 let column = x / tile_width;
-                let row = row / view::TILE_HEIGHT;
-                if column >= tab.tile_columns || row >= view::tile_rows(rows) {
+                let row = row / tile_height;
+                if column >= tab.tile_columns || row >= view::tile_rows(rows, tab.view_mode) {
                     return None;
                 }
                 (tab.tile_offset + row) * tab.tile_columns + column
@@ -2205,7 +2230,7 @@ impl Browser {
                 }
                 (tab.compact_offset + column) * rows_per_col + row
             }
-            sort::ViewMode::Details | sort::ViewMode::Plain | sort::ViewMode::Columns => {
+            sort::ViewMode::Details | sort::ViewMode::Plain | sort::ViewMode::Columns | sort::ViewMode::List => {
                 tab.cursor.offset() + row
             }
         };
@@ -2310,6 +2335,17 @@ impl Browser {
                 Location::Remote("network:///".into()),
             ))?,
             menu::Command::Trash => self.open_trash()?,
+            menu::Command::TrashSelection => self.trash_selection()?,
+            menu::Command::OpenBookmark(index) => {
+                if let Some(location) = self.bookmarks.get(index).map(|bookmark| bookmark.location.clone()) {
+                    self.visit_place(&view::PlaceTarget::Location(location))?;
+                }
+            }
+            menu::Command::GoToPlace(index) => {
+                if let Some((_, path)) = self.places.get(index).cloned() {
+                    self.visit_place(&view::PlaceTarget::Location(Location::Local(path)))?;
+                }
+            }
             menu::Command::Shortcuts => {
                 self.menu = Some(menu::Open::new(menu::Menu::Shortcuts, &self.plugins))
             }
@@ -2358,6 +2394,17 @@ impl Browser {
                     self.preview.clear();
                 }
             }
+            menu::Command::ToggleMenuBar => {
+                self.settings.show_menu_bar = !self.settings.show_menu_bar;
+                if !self.settings.show_menu_bar {
+                    self.menu = None;
+                }
+                self.save_settings();
+            }
+            menu::Command::TogglePlaces => {
+                self.show_places = !self.show_places;
+                self.save_settings();
+            }
             menu::Command::ToggleIcons => {
                 self.show_icons = !self.show_icons;
                 self.save_settings();
@@ -2376,6 +2423,10 @@ impl Browser {
             menu::Command::StartFilter => self.start_filter(),
             menu::Command::Plugin(index) => self.run_plugin(index)?,
             menu::Command::ReloadPlugins => self.reload_plugins(),
+            menu::Command::ManagePlugins => {
+                self.menu = Some(menu::Open::plugin_manager(&self.plugins));
+            }
+            menu::Command::TogglePlugin(index) => self.toggle_plugin(index),
             menu::Command::Text | menu::Command::Separator => {}
         }
         Ok(false)
@@ -2386,8 +2437,17 @@ impl Browser {
             .menu
             .as_ref()
             .is_some_and(|open| open.menu == selection);
-        self.menu = (!same).then(|| menu::Open::new(selection, &self.plugins));
+        self.menu = (!same).then(|| self.open_menu(selection));
         self.shell_focused = false;
+    }
+
+    fn open_menu(&self, selection: menu::Menu) -> menu::Open {
+        menu::Open::with_locations(
+            selection,
+            &self.plugins,
+            &self.bookmarks,
+            &self.places,
+        )
     }
 
     fn run_plugin(&mut self, index: usize) -> io::Result<()> {
@@ -2402,13 +2462,16 @@ impl Browser {
             selected.push(current.clone());
         }
         let task = plugin.start(current, selected)?;
-        self.set_status(StatusTone::Info, format!("Running plugin {}…", task.name));
+        self.set_status(StatusTone::Info, format!("Running {}…", task.name));
         self.plugin_tasks.push(task);
         Ok(())
     }
 
     fn reload_plugins(&mut self) {
-        let (plugins, errors) = plugins::load_all();
+        let (mut plugins, errors) = plugins::load_all();
+        for plugin in &mut plugins {
+            plugin.enabled = !self.settings.disabled_plugins.contains(&plugin.id);
+        }
         let count = plugins.len();
         self.plugins = plugins;
         self.menu = Some(menu::Open::new(menu::Menu::Plugins, &self.plugins));
@@ -2419,25 +2482,77 @@ impl Browser {
         }
     }
 
+    fn toggle_plugin(&mut self, index: usize) {
+        let Some(plugin) = self.plugins.get_mut(index) else {
+            self.set_status(StatusTone::Error, "Plugin is no longer available");
+            return;
+        };
+        plugin.enabled = !plugin.enabled;
+        if plugin.enabled {
+            self.settings.disabled_plugins.retain(|id| id != &plugin.id);
+        } else if !self.settings.disabled_plugins.contains(&plugin.id) {
+            self.settings.disabled_plugins.push(plugin.id.clone());
+            self.settings.disabled_plugins.sort();
+        }
+        let label = plugin.name.clone();
+        let enabled = plugin.enabled;
+        self.menu = Some(menu::Open::plugin_manager(&self.plugins));
+        match self.settings.save() {
+            Ok(()) => self.set_status(
+                StatusTone::Success,
+                format!("{} {}", label, if enabled { "enabled" } else { "disabled" }),
+            ),
+            Err(error) => self.set_status(
+                StatusTone::Error,
+                format!("Could not save plugin setting: {error}"),
+            ),
+        }
+    }
+
     fn poll_plugins(&mut self) -> bool {
         let mut finished = Vec::new();
-        self.plugin_tasks.retain(|task| {
-            if let Some(result) = task.poll() {
-                finished.push((task.name.clone(), result));
-                false
-            } else {
+        let mut progressed = false;
+        self.plugin_tasks.retain_mut(|task| match task.poll() {
+            Some(plugins::Update::Progress) => {
+                progressed = true;
                 true
             }
+            Some(plugins::Update::Finished(result)) => {
+                finished.push((task.name.clone(), result));
+                false
+            }
+            None => true,
         });
-        let changed = !finished.is_empty();
+        let changed = progressed || !finished.is_empty();
+        let mut completion_notice = None;
         for (name, result) in &finished {
             match result {
                 Ok(message) => {
                     self.refresh_tabs();
-                    self.set_status(StatusTone::Success, message.clone());
+                    if self.plugin_tasks.is_empty() {
+                        self.set_status(StatusTone::Success, message.clone());
+                    } else {
+                        completion_notice = Some(message.clone());
+                    }
                 }
-                Err(error) => self.set_status(StatusTone::Error, format!("{name}: {error}")),
+                Err(error) => {
+                    if self.plugin_tasks.is_empty() {
+                        self.set_status(StatusTone::Error, format!("{name}: {error}"));
+                    } else {
+                        completion_notice = Some(format!("{name} failed: {error}"));
+                    }
+                }
             }
+        }
+        if !self.plugin_tasks.is_empty() {
+            let count = self.plugin_tasks.len();
+            self.set_status(
+                StatusTone::Info,
+                completion_notice.map_or_else(
+                    || format!("{count} background operation{} active", if count == 1 { "" } else { "s" }),
+                    |notice| format!("{count} active · {notice}"),
+                ),
+            );
         }
         changed
     }
@@ -2595,6 +2710,46 @@ impl Browser {
             }
             return Ok(false);
         }
+        if key.code == KeyCode::Char('m')
+            && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            self.settings.show_menu_bar = !self.settings.show_menu_bar;
+            if !self.settings.show_menu_bar {
+                self.menu = None;
+            }
+            self.save_settings();
+            return Ok(false);
+        }
+        if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
+            self.show_places = !self.show_places;
+            self.save_settings();
+            return Ok(false);
+        }
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::F(1) => {
+                    self.menu = Some(menu::Open::new(menu::Menu::Shortcuts, &self.plugins));
+                    return Ok(false);
+                }
+                KeyCode::F(3) => {
+                    self.toggle_split()?;
+                    return Ok(false);
+                }
+                KeyCode::F(5) if self.split.is_some() => {
+                    self.transfer_to_other_pane(Mode::Copy)?;
+                    return Ok(false);
+                }
+                KeyCode::F(6) if self.split.is_some() => {
+                    self.transfer_to_other_pane(Mode::Move)?;
+                    return Ok(false);
+                }
+                KeyCode::F(8) => {
+                    self.trash_selection()?;
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
         if !self.shell_focused {
             if key.code == KeyCode::F(10) && key.modifiers == KeyModifiers::SHIFT {
                 let index = self.tabs[self.active].cursor.selected();
@@ -2721,6 +2876,8 @@ impl Browser {
             (KeyCode::Char('3'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Compact),
             (KeyCode::Char('4'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Plain),
             (KeyCode::Char('5'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Columns),
+            (KeyCode::Char('6'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::List),
+            (KeyCode::Char('7'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Gallery),
             (KeyCode::Char('i' | 'I'), KeyModifiers::ALT) => {
                 self.show_icons = !self.show_icons;
                 self.save_settings();
@@ -2751,7 +2908,6 @@ impl Browser {
             }
             (KeyCode::Delete, KeyModifiers::NONE) => self.trash_selection()?,
             (KeyCode::Delete, KeyModifiers::SHIFT) => self.request_delete(),
-            (KeyCode::F(3), _) => self.toggle_split()?,
             (KeyCode::F(9), _) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
                 self.show_info = !self.show_info;
                 self.save_settings();
@@ -2809,13 +2965,16 @@ impl Browser {
                 self.refresh_listing(!self.tabs[self.active].show_hidden)?;
             }
             (KeyCode::F(5), _) => self.refresh_listing(self.tabs[self.active].show_hidden)?,
+            (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+                self.refresh_listing(self.tabs[self.active].show_hidden)?
+            }
             (KeyCode::Left, KeyModifiers::ALT) => self.history(true)?,
             (KeyCode::Right, KeyModifiers::ALT) => self.history(false)?,
             (KeyCode::Up, KeyModifiers::ALT) | (KeyCode::Backspace, _) => self.parent()?,
             (KeyCode::PageUp | KeyCode::PageDown, modifiers) => {
                 let tab = &mut self.tabs[self.active];
                 let step = match tab.view_mode {
-                    sort::ViewMode::Icons => {
+                    sort::ViewMode::Icons | sort::ViewMode::Gallery => {
                         (tab.tile_columns * tab.page_rows.max(1)) as isize
                     }
                     sort::ViewMode::Compact => {
@@ -2834,7 +2993,10 @@ impl Browser {
             }
             (KeyCode::Up | KeyCode::Down, modifiers) => {
                 let tab = &mut self.tabs[self.active];
-                let step = if tab.view_mode == sort::ViewMode::Icons {
+                let step = if matches!(
+                    tab.view_mode,
+                    sort::ViewMode::Icons | sort::ViewMode::Gallery
+                ) {
                     tab.tile_columns as isize
                 } else {
                     1
@@ -2845,7 +3007,7 @@ impl Browser {
                 );
             }
             (KeyCode::Left | KeyCode::Right, modifiers) => match self.tabs[self.active].view_mode {
-                sort::ViewMode::Icons => {
+                sort::ViewMode::Icons | sort::ViewMode::Gallery => {
                     self.tabs[self.active].move_cursor(
                         if key.code == KeyCode::Left { -1 } else { 1 },
                         modifiers,
@@ -3038,7 +3200,7 @@ impl Browser {
                     && let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point))
                     && self.menu.as_ref().is_some_and(|open| open.menu != *menu)
                 {
-                    self.menu = Some(menu::Open::new(*menu, &self.plugins));
+                    self.menu = Some(self.open_menu(*menu));
                     return Ok(false);
                 }
                 if areas.menu_items.contains(point) {
@@ -3058,14 +3220,6 @@ impl Browser {
             return Ok(false);
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-            if areas.menu_toggle.contains(point) {
-                self.settings.show_menu_bar = !self.settings.show_menu_bar;
-                if !self.settings.show_menu_bar {
-                    self.menu = None;
-                }
-                self.save_settings();
-                return Ok(false);
-            }
             if let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point)) {
                 self.toggle_menu(*menu);
                 return Ok(false);
@@ -3222,8 +3376,18 @@ impl Browser {
                     self.sort_by(*key);
                 }
             }
-            MouseEventKind::Down(MouseButton::Right) if files.contains(point) => {
-                let index = Self::item_at(&self.tabs[self.active], files, point);
+            MouseEventKind::Down(MouseButton::Left)
+                if pane.is_some_and(|pane| point.y == pane.outer.y) =>
+            {
+                self.edit_location();
+            }
+            MouseEventKind::Down(MouseButton::Right)
+                if pane.is_some_and(|pane| pane.outer.contains(point)) =>
+            {
+                let index = files
+                    .contains(point)
+                    .then(|| Self::item_at(&self.tabs[self.active], files, point))
+                    .flatten();
                 self.open_context(index, Some(point));
             }
             MouseEventKind::Down(MouseButton::Left)
@@ -3260,7 +3424,7 @@ impl Browser {
                 self.manual_scroll = true;
                 let tab = &mut self.tabs[self.active];
                 let step = match tab.view_mode {
-                    sort::ViewMode::Icons | sort::ViewMode::Compact => 1,
+                    sort::ViewMode::Icons | sort::ViewMode::Gallery | sort::ViewMode::Compact => 1,
                     _ => 3,
                 };
                 tab.scroll_viewport(if mouse.kind == MouseEventKind::ScrollUp {

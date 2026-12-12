@@ -1,10 +1,12 @@
 use std::{
     collections::HashSet,
-    env, fs, io,
+    env, fs,
+    io::{self, Read},
     os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{Arc, Mutex},
     thread,
 };
 
@@ -17,20 +19,39 @@ pub(crate) struct Plugin {
     pub id: String,
     pub name: String,
     executable: PathBuf,
+    pub context_menu: bool,
+    pub enabled: bool,
+    pub remote_only: bool,
+    pub local_only: bool,
 }
 
 pub(crate) struct Running {
     pub name: String,
+    pub progress: String,
+    latest_progress: Arc<Mutex<String>>,
     result: Receiver<io::Result<String>>,
 }
 
+pub(crate) enum Update {
+    Progress,
+    Finished(io::Result<String>),
+}
+
 impl Running {
-    pub(crate) fn poll(&self) -> Option<io::Result<String>> {
+    pub(crate) fn poll(&mut self) -> Option<Update> {
+        if let Ok(progress) = self.latest_progress.lock()
+            && *progress != self.progress
+        {
+            self.progress.clone_from(&progress);
+            return Some(Update::Progress);
+        }
         match self.result.try_recv() {
-            Ok(result) => Some(result),
+            Ok(result) => Some(Update::Finished(result)),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                Some(Err(io::Error::other("Plugin worker stopped unexpectedly")))
+                Some(Update::Finished(Err(io::Error::other(
+                    "Plugin worker stopped unexpectedly",
+                ))))
             }
         }
     }
@@ -41,12 +62,19 @@ impl Plugin {
         let plugin = self.clone();
         let name = self.name.clone();
         let (send, result) = mpsc::channel();
+        let latest_progress = Arc::new(Mutex::new("Starting…".into()));
+        let worker_progress = Arc::clone(&latest_progress);
         thread::Builder::new()
             .name(format!("tf-plugin-{}", self.id))
             .spawn(move || {
-                let _ = send.send(run(&plugin, &current, &selected));
+                let _ = send.send(run(&plugin, &current, &selected, &worker_progress));
             })?;
-        Ok(Running { name, result })
+        Ok(Running {
+            name,
+            progress: "Starting…".into(),
+            latest_progress,
+            result,
+        })
     }
 }
 
@@ -159,10 +187,26 @@ fn load_one(directory: &Path) -> io::Result<Plugin> {
             "plugin command must be an executable file",
         ));
     }
+    let context_menu = table
+        .get("context_menu")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let remote_only = table
+        .get("remote_only")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let local_only = table
+        .get("local_only")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
     Ok(Plugin {
         id: id.to_owned(),
         name: name.to_owned(),
         executable,
+        context_menu,
+        enabled: true,
+        remote_only,
+        local_only,
     })
 }
 
@@ -174,7 +218,12 @@ fn required_string<'a>(table: &'a toml::Table, key: &str) -> io::Result<&'a str>
         .ok_or_else(|| io::Error::other(format!("missing non-empty string '{key}'")))
 }
 
-fn run(plugin: &Plugin, current: &Location, selected: &[Location]) -> io::Result<String> {
+fn run(
+    plugin: &Plugin,
+    current: &Location,
+    selected: &[Location],
+    progress: &Arc<Mutex<String>>,
+) -> io::Result<String> {
     let mut command = Command::new(&plugin.executable);
     command
         .env("TF_PLUGIN_API", API_VERSION.to_string())
@@ -188,10 +237,29 @@ fn run(plugin: &Plugin, current: &Location, selected: &[Location]) -> io::Result
     if let Location::Local(path) = current {
         command.env("TF_CURRENT_DIR", path);
     }
-    let output = command.output()?;
-    let stdout = clean_output(&output.stdout);
-    let stderr = clean_output(&output.stderr);
-    if output.status.success() {
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Plugin stdout was not captured"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("Plugin stderr was not captured"))?;
+    let stdout_progress = Arc::clone(progress);
+    let stdout_reader = thread::spawn(move || capture_stream(stdout, &stdout_progress));
+    let stderr_progress = Arc::clone(progress);
+    let stderr_reader = thread::spawn(move || capture_stream(stderr, &stderr_progress));
+    let status = child.wait()?;
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| io::Error::other("Plugin stdout reader stopped unexpectedly"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| io::Error::other("Plugin stderr reader stopped unexpectedly"))??;
+    let stdout = clean_output(&stdout);
+    let stderr = clean_output(&stderr);
+    if status.success() {
         Ok(if stdout.is_empty() {
             format!("{} completed", plugin.name)
         } else {
@@ -200,19 +268,65 @@ fn run(plugin: &Plugin, current: &Location, selected: &[Location]) -> io::Result
     } else {
         let detail = if stderr.is_empty() { stdout } else { stderr };
         Err(io::Error::other(if detail.is_empty() {
-            format!("{} failed ({})", plugin.name, output.status)
+            format!("{} failed ({status})", plugin.name)
         } else {
             format!("{} failed: {detail}", plugin.name)
         }))
     }
 }
 
+fn capture_stream(mut reader: impl Read, progress: &Arc<Mutex<String>>) -> io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    let mut pending = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        captured.extend_from_slice(&buffer[..count]);
+        if captured.len() > 64 * 1024 {
+            captured.drain(..captured.len() - 64 * 1024);
+        }
+        for byte in &buffer[..count] {
+            if matches!(*byte, b'\r' | b'\n') {
+                if !pending.is_empty() {
+                    let message = clean_output(&pending);
+                    if !message.is_empty() {
+                        if let Ok(mut current) = progress.lock() {
+                            *current = message;
+                        }
+                    }
+                    pending.clear();
+                }
+            } else if pending.len() < 4096 {
+                pending.push(*byte);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let message = clean_output(&pending);
+        if !message.is_empty() {
+            if let Ok(mut current) = progress.lock() {
+                *current = message;
+            }
+        }
+    }
+    Ok(captured)
+}
+
 fn clean_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
+    let clean: String = String::from_utf8_lossy(bytes)
         .chars()
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
-        .take(240)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+        .collect();
+    let clean = clean.trim();
+    let start = clean.len().saturating_sub(240);
+    let start = clean
+        .char_indices()
+        .find(|(index, _)| *index >= start)
+        .map_or(0, |(index, _)| index);
+    clean[start..].to_owned()
 }
