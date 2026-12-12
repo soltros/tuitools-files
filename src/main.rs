@@ -56,9 +56,7 @@ impl Entry {
     }
 
     fn is_symlink(&self) -> bool {
-        self.metadata
-            .as_ref()
-            .is_some_and(fs::Metadata::is_symlink)
+        self.metadata.as_ref().is_some_and(fs::Metadata::is_symlink)
     }
 
     fn is_executable(&self) -> bool {
@@ -344,8 +342,7 @@ impl Tab {
             sort::ViewMode::Details
             | sort::ViewMode::Plain
             | sort::ViewMode::Columns
-            | sort::ViewMode::List =>
-            {
+            | sort::ViewMode::List => {
                 let visible = self.page_rows.max(1);
                 let max_offset = self.entries.len().saturating_sub(visible);
                 let next = self
@@ -438,7 +435,6 @@ struct Browser {
     split: Option<Split>,
     maximize_panel: bool,
     show_info: bool,
-    show_places: bool,
     show_icons: bool,
     settings: settings::Settings,
     menu: Option<menu::Open>,
@@ -458,7 +454,6 @@ struct Browser {
     delete_confirmation: Option<DeleteConfirmation>,
     places: Vec<(&'static str, PathBuf)>,
     bookmarks: Vec<bookmarks::Bookmark>,
-    sidebar_offset: usize,
     device_monitor: Option<devices::Monitor>,
     devices: Vec<devices::Device>,
     device_busy: bool,
@@ -539,7 +534,6 @@ impl Browser {
             split: None,
             maximize_panel: false,
             show_info: settings.show_info,
-            show_places: settings.show_places,
             show_icons: settings.show_icons,
             settings,
             menu: None,
@@ -559,7 +553,6 @@ impl Browser {
             delete_confirmation: None,
             places,
             bookmarks,
-            sidebar_offset: 0,
             device_monitor: None,
             devices: Vec::new(),
             device_busy: false,
@@ -1218,22 +1211,23 @@ impl Browser {
 
     fn poll_launches(&mut self) -> bool {
         let mut changed = false;
-        self.children.retain_mut(|(child, _)| match child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(exit)) if exit.success() => false,
-            Ok(Some(exit)) => {
-                changed = true;
-                self.status_tone = StatusTone::Error;
-                self.status = Some(format!("Open failed ({exit})"));
-                false
-            }
-            Err(error) => {
-                changed = true;
-                self.status_tone = StatusTone::Error;
-                self.status = Some(error.to_string());
-                false
-            }
-        });
+        self.children
+            .retain_mut(|(child, _)| match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(exit)) if exit.success() => false,
+                Ok(Some(exit)) => {
+                    changed = true;
+                    self.status_tone = StatusTone::Error;
+                    self.status = Some(format!("Open failed ({exit})"));
+                    false
+                }
+                Err(error) => {
+                    changed = true;
+                    self.status_tone = StatusTone::Error;
+                    self.status = Some(error.to_string());
+                    false
+                }
+            });
         changed
     }
 
@@ -1444,11 +1438,7 @@ impl Browser {
             self.set_status(StatusTone::Info, "Permissions require a local file");
             return Ok(());
         }
-        let Some(entry) = tab
-            .cursor
-            .selected()
-            .and_then(|i| tab.entries.get(i))
-        else {
+        let Some(entry) = tab.cursor.selected().and_then(|i| tab.entries.get(i)) else {
             self.set_status(StatusTone::Info, "Select a file first");
             return Ok(());
         };
@@ -1523,11 +1513,7 @@ impl Browser {
             self.set_status(StatusTone::Info, "Extract requires a local archive");
             return Ok(());
         }
-        let Some(entry) = tab
-            .cursor
-            .selected()
-            .and_then(|i| tab.entries.get(i))
-        else {
+        let Some(entry) = tab.cursor.selected().and_then(|i| tab.entries.get(i)) else {
             self.set_status(StatusTone::Info, "Select an archive to extract");
             return Ok(());
         };
@@ -1562,9 +1548,7 @@ impl Browser {
         if tab.shell.as_ref().is_none_or(shell::Shell::ended) {
             tab.shell = Some(shell::Shell::start(&target_dir, 10, 80)?);
         } else if let Some(shell) = &tab.shell {
-            let escaped = target_dir
-                .to_string_lossy()
-                .replace('\'', "'\\''");
+            let escaped = target_dir.to_string_lossy().replace('\'', "'\\''");
             let cmd = format!("cd '{escaped}'\r");
             let _ = shell.paste(&cmd);
         }
@@ -1638,16 +1622,47 @@ impl Browser {
 
     fn set_view_mode(&mut self, mode: sort::ViewMode) {
         self.tabs[self.active].view_mode = mode;
+        self.settings.default_view = mode;
+        if let Err(error) = self.settings.save() {
+            self.set_status(StatusTone::Error, format!("Could not save view: {error}"));
+            return;
+        }
         self.manual_scroll = false;
-        self.set_status(StatusTone::Info, format!("View: {}", mode.label()));
+        self.set_status(StatusTone::Success, format!("View saved: {}", mode.label()));
+    }
+
+    fn adjust_icon_zoom(&mut self, adjustment: i16) {
+        if self.tabs[self.active].view_mode != sort::ViewMode::Icons {
+            self.set_status(StatusTone::Info, "Icon zoom is available in Icons view");
+            return;
+        }
+        let zoom = i16::from(self.settings.icon_zoom);
+        self.settings.icon_zoom = (zoom + adjustment).clamp(50, 200) as u8;
+        self.save_settings();
+        self.set_status(
+            StatusTone::Info,
+            format!("Icon zoom: {}%", self.settings.icon_zoom),
+        );
+    }
+
+    fn reset_icon_zoom(&mut self) {
+        if self.tabs[self.active].view_mode != sort::ViewMode::Icons {
+            self.set_status(StatusTone::Info, "Icon zoom is available in Icons view");
+            return;
+        }
+        self.settings.icon_zoom = 100;
+        self.save_settings();
+        self.set_status(StatusTone::Info, "Icon zoom: 100%");
     }
 
     fn save_settings(&mut self) {
         self.settings.show_icons = self.show_icons;
         self.settings.show_info = self.show_info;
-        self.settings.show_places = self.show_places;
         if let Err(error) = self.settings.save() {
-            self.set_status(StatusTone::Error, format!("Could not save settings: {error}"));
+            self.set_status(
+                StatusTone::Error,
+                format!("Could not save settings: {error}"),
+            );
         }
     }
 
@@ -1659,7 +1674,10 @@ impl Browser {
                 format!("Default view: {}", self.settings.default_view.label()),
             ),
             Err(error) => {
-                self.set_status(StatusTone::Error, format!("Could not save settings: {error}"));
+                self.set_status(
+                    StatusTone::Error,
+                    format!("Could not save settings: {error}"),
+                );
             }
         }
     }
@@ -1750,8 +1768,8 @@ impl Browser {
                 return self.open_trash();
             }
             if trimmed.starts_with("file://") {
-                let path = gio::prelude::FileExt::path(&gio::File::for_uri(trimmed))
-                    .ok_or_else(|| {
+                let path =
+                    gio::prelude::FileExt::path(&gio::File::for_uri(trimmed)).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "Invalid file URI")
                     })?;
                 return self.navigate(path);
@@ -1802,9 +1820,7 @@ impl Browser {
             ));
         }
         match &input.action {
-            InputAction::Location
-            | InputAction::Search
-            | InputAction::SelectPattern => {
+            InputAction::Location | InputAction::Search | InputAction::SelectPattern => {
                 unreachable!()
             }
             InputAction::NewFolder => {
@@ -1980,7 +1996,10 @@ impl Browser {
             tab.shell_visible = false;
             self.shell_focused = false;
         } else if tab.trash || tab.remote_uri.is_some() || tab.listing.is_some() {
-            self.set_status(StatusTone::Info, "Open a local folder before starting a shell");
+            self.set_status(
+                StatusTone::Info,
+                "Open a local folder before starting a shell",
+            );
         } else {
             if tab.shell.as_ref().is_none_or(shell::Shell::ended) {
                 tab.shell = Some(shell::Shell::start(&tab.directory, 10, 80)?);
@@ -2017,7 +2036,10 @@ impl Browser {
     fn bookmark_current(&mut self, remove: bool) -> io::Result<()> {
         let tab = &self.tabs[self.active];
         if tab.trash || tab.listing.is_some() {
-            self.set_status(StatusTone::Info, "Open a folder before changing its bookmark");
+            self.set_status(
+                StatusTone::Info,
+                "Open a folder before changing its bookmark",
+            );
             return Ok(());
         }
         let (bookmarks, changed) = if remove {
@@ -2036,22 +2058,10 @@ impl Browser {
         Ok(())
     }
 
-    fn visit_place(&mut self, target: &view::PlaceTarget) -> io::Result<()> {
+    fn visit_place(&mut self, target: &Location) -> io::Result<()> {
         match target {
-            view::PlaceTarget::Trash => self.open_trash(),
-            view::PlaceTarget::ConnectServer => {
-                self.open_connect_dialog();
-                Ok(())
-            }
-            view::PlaceTarget::Device(device) => match &device.location {
-                Some(Location::Local(path)) => self.navigate(path.clone()),
-                Some(Location::Remote(uri)) => {
-                    self.request_directory(Location::Remote(uri.clone()), listing::Action::Navigate)
-                }
-                None => self.device_request(devices::Request::Mount(device.key.clone())),
-            },
-            view::PlaceTarget::Location(Location::Local(path)) => self.navigate(path.clone()),
-            view::PlaceTarget::Location(Location::Remote(uri)) => {
+            Location::Local(path) => self.navigate(path.clone()),
+            Location::Remote(uri) => {
                 self.request_directory(Location::Remote(uri.clone()), listing::Action::Navigate)
             }
         }
@@ -2198,7 +2208,7 @@ impl Browser {
         }
     }
 
-    fn item_at(tab: &Tab, rows: Rect, point: Position) -> Option<usize> {
+    fn item_at(tab: &Tab, rows: Rect, point: Position, icon_zoom: u8) -> Option<usize> {
         if !rows.contains(point) {
             return None;
         }
@@ -2206,8 +2216,8 @@ impl Browser {
         let index = match tab.view_mode {
             sort::ViewMode::Icons | sort::ViewMode::Gallery => {
                 let x = usize::from(point.x - rows.x);
-                let tile_width = view::tile_width(rows, tab.view_mode);
-                let tile_height = view::tile_height(tab.view_mode);
+                let tile_width = view::tile_width(rows, tab.view_mode, icon_zoom);
+                let tile_height = view::tile_height(tab.view_mode, icon_zoom);
                 if (tile_width > 1 && x % tile_width == tile_width - 1)
                     || row % tile_height == tile_height - 1
                 {
@@ -2215,7 +2225,9 @@ impl Browser {
                 }
                 let column = x / tile_width;
                 let row = row / tile_height;
-                if column >= tab.tile_columns || row >= view::tile_rows(rows, tab.view_mode) {
+                if column >= tab.tile_columns
+                    || row >= view::tile_rows(rows, tab.view_mode, icon_zoom)
+                {
                     return None;
                 }
                 (tab.tile_offset + row) * tab.tile_columns + column
@@ -2230,9 +2242,10 @@ impl Browser {
                 }
                 (tab.compact_offset + column) * rows_per_col + row
             }
-            sort::ViewMode::Details | sort::ViewMode::Plain | sort::ViewMode::Columns | sort::ViewMode::List => {
-                tab.cursor.offset() + row
-            }
+            sort::ViewMode::Details
+            | sort::ViewMode::Plain
+            | sort::ViewMode::Columns
+            | sort::ViewMode::List => tab.cursor.offset() + row,
         };
         (index < tab.entries.len()).then_some(index)
     }
@@ -2331,19 +2344,21 @@ impl Browser {
                     self.navigate(home)?;
                 }
             }
-            menu::Command::Network => self.visit_place(&view::PlaceTarget::Location(
-                Location::Remote("network:///".into()),
-            ))?,
+            menu::Command::Network => self.visit_place(&Location::Remote("network:///".into()))?,
             menu::Command::Trash => self.open_trash()?,
             menu::Command::TrashSelection => self.trash_selection()?,
             menu::Command::OpenBookmark(index) => {
-                if let Some(location) = self.bookmarks.get(index).map(|bookmark| bookmark.location.clone()) {
-                    self.visit_place(&view::PlaceTarget::Location(location))?;
+                if let Some(location) = self
+                    .bookmarks
+                    .get(index)
+                    .map(|bookmark| bookmark.location.clone())
+                {
+                    self.visit_place(&location)?;
                 }
             }
             menu::Command::GoToPlace(index) => {
                 if let Some((_, path)) = self.places.get(index).cloned() {
-                    self.visit_place(&view::PlaceTarget::Location(Location::Local(path)))?;
+                    self.visit_place(&Location::Local(path))?;
                 }
             }
             menu::Command::Shortcuts => {
@@ -2380,6 +2395,9 @@ impl Browser {
             menu::Command::CopyToOtherPane => self.transfer_to_other_pane(Mode::Copy)?,
             menu::Command::MoveToOtherPane => self.transfer_to_other_pane(Mode::Move)?,
             menu::Command::SetView(mode) => self.set_view_mode(mode),
+            menu::Command::IconZoomIn => self.adjust_icon_zoom(25),
+            menu::Command::IconZoomOut => self.adjust_icon_zoom(-25),
+            menu::Command::IconZoomReset => self.reset_icon_zoom(),
             menu::Command::SetDefaultView(mode) => self.set_default_view(mode),
             menu::Command::ToggleDefaultIcons => {
                 self.show_icons = !self.show_icons;
@@ -2388,9 +2406,7 @@ impl Browser {
             menu::Command::ToggleDefaultInfo => {
                 self.show_info = !self.show_info;
                 self.save_settings();
-                if !self.show_info
-                    && self.tabs[self.active].view_mode != sort::ViewMode::Columns
-                {
+                if !self.show_info && self.tabs[self.active].view_mode != sort::ViewMode::Columns {
                     self.preview.clear();
                 }
             }
@@ -2399,10 +2415,6 @@ impl Browser {
                 if !self.settings.show_menu_bar {
                     self.menu = None;
                 }
-                self.save_settings();
-            }
-            menu::Command::TogglePlaces => {
-                self.show_places = !self.show_places;
                 self.save_settings();
             }
             menu::Command::ToggleIcons => {
@@ -2442,12 +2454,7 @@ impl Browser {
     }
 
     fn open_menu(&self, selection: menu::Menu) -> menu::Open {
-        menu::Open::with_locations(
-            selection,
-            &self.plugins,
-            &self.bookmarks,
-            &self.places,
-        )
+        menu::Open::with_locations(selection, &self.plugins, &self.bookmarks, &self.places)
     }
 
     fn run_plugin(&mut self, index: usize) -> io::Result<()> {
@@ -2549,7 +2556,12 @@ impl Browser {
             self.set_status(
                 StatusTone::Info,
                 completion_notice.map_or_else(
-                    || format!("{count} background operation{} active", if count == 1 { "" } else { "s" }),
+                    || {
+                        format!(
+                            "{count} background operation{} active",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    },
                     |notice| format!("{count} active · {notice}"),
                 ),
             );
@@ -2599,24 +2611,19 @@ impl Browser {
                     self.bulk_rename = None;
                     self.clear_status();
                 }
-                ops::BulkRenameAction::Apply => {
-                    match bulk.execute() {
-                        Ok((count, pairs)) => {
-                            self.bulk_rename = None;
-                            if !pairs.is_empty() {
-                                self.undo.push(ops::UndoAction::BulkRename(pairs));
-                            }
-                            self.refresh_tabs();
-                            self.set_status(
-                                StatusTone::Success,
-                                format!("Renamed {count} items"),
-                            );
+                ops::BulkRenameAction::Apply => match bulk.execute() {
+                    Ok((count, pairs)) => {
+                        self.bulk_rename = None;
+                        if !pairs.is_empty() {
+                            self.undo.push(ops::UndoAction::BulkRename(pairs));
                         }
-                        Err(error) => {
-                            self.set_status(StatusTone::Error, error.to_string());
-                        }
+                        self.refresh_tabs();
+                        self.set_status(StatusTone::Success, format!("Renamed {count} items"));
                     }
-                }
+                    Err(error) => {
+                        self.set_status(StatusTone::Error, error.to_string());
+                    }
+                },
             }
             return Ok(false);
         }
@@ -2720,11 +2727,6 @@ impl Browser {
             self.save_settings();
             return Ok(false);
         }
-        if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
-            self.show_places = !self.show_places;
-            self.save_settings();
-            return Ok(false);
-        }
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::F(1) => {
@@ -2810,7 +2812,10 @@ impl Browser {
                 (KeyCode::Delete, KeyModifiers::NONE) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
             )
         {
-            self.set_status(StatusTone::Info, "This action currently needs a local folder");
+            self.set_status(
+                StatusTone::Info,
+                "This action currently needs a local folder",
+            );
             return Ok(false);
         }
         if self.tabs[self.active].trash {
@@ -2878,6 +2883,9 @@ impl Browser {
             (KeyCode::Char('5'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Columns),
             (KeyCode::Char('6'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::List),
             (KeyCode::Char('7'), KeyModifiers::ALT) => self.set_view_mode(sort::ViewMode::Gallery),
+            (KeyCode::Char('+' | '='), KeyModifiers::CONTROL) => self.adjust_icon_zoom(25),
+            (KeyCode::Char('-'), KeyModifiers::CONTROL) => self.adjust_icon_zoom(-25),
+            (KeyCode::Char('0'), KeyModifiers::CONTROL) => self.reset_icon_zoom(),
             (KeyCode::Char('i' | 'I'), KeyModifiers::ALT) => {
                 self.show_icons = !self.show_icons;
                 self.save_settings();
@@ -2911,9 +2919,7 @@ impl Browser {
             (KeyCode::F(9), _) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
                 self.show_info = !self.show_info;
                 self.save_settings();
-                if !self.show_info
-                    && self.tabs[self.active].view_mode != sort::ViewMode::Columns
-                {
+                if !self.show_info && self.tabs[self.active].view_mode != sort::ViewMode::Columns {
                     self.preview.clear();
                 }
             }
@@ -3008,16 +3014,18 @@ impl Browser {
             }
             (KeyCode::Left | KeyCode::Right, modifiers) => match self.tabs[self.active].view_mode {
                 sort::ViewMode::Icons | sort::ViewMode::Gallery => {
-                    self.tabs[self.active].move_cursor(
-                        if key.code == KeyCode::Left { -1 } else { 1 },
-                        modifiers,
-                    );
+                    self.tabs[self.active]
+                        .move_cursor(if key.code == KeyCode::Left { -1 } else { 1 }, modifiers);
                 }
                 sort::ViewMode::Compact => {
                     let tab = &mut self.tabs[self.active];
                     let step = tab.compact_rows.max(1) as isize;
                     tab.move_cursor(
-                        if key.code == KeyCode::Left { -step } else { step },
+                        if key.code == KeyCode::Left {
+                            -step
+                        } else {
+                            step
+                        },
                         modifiers,
                     );
                 }
@@ -3061,7 +3069,10 @@ impl Browser {
                     return Ok(false);
                 }
                 if areas.connect.connect_button.contains(point) {
-                    let action = self.connect_dialog.as_mut().map(connect::Dialog::try_submit);
+                    let action = self
+                        .connect_dialog
+                        .as_mut()
+                        .map(connect::Dialog::try_submit);
                     if let Some(connect::Action::Connect { uri, bookmark }) = action {
                         match self.connect_to_server(uri, bookmark) {
                             Ok(()) => self.connect_dialog = None,
@@ -3196,8 +3207,14 @@ impl Browser {
         }
         if mouse.kind == MouseEventKind::Moved {
             if self.menu.is_some() {
-                if !self.menu.as_ref().is_some_and(|open| matches!(open.menu, menu::Menu::Context(_)))
-                    && let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point))
+                if !self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|open| matches!(open.menu, menu::Menu::Context(_)))
+                    && let Some((menu, _)) = areas
+                        .menu_buttons
+                        .iter()
+                        .find(|(_, area)| area.contains(point))
                     && self.menu.as_ref().is_some_and(|open| open.menu != *menu)
                 {
                     self.menu = Some(self.open_menu(*menu));
@@ -3205,7 +3222,9 @@ impl Browser {
                 }
                 if areas.menu_items.contains(point) {
                     let row = areas.menu_first + usize::from(point.y - areas.menu_items.y);
-                    let command = self.menu.as_ref()
+                    let command = self
+                        .menu
+                        .as_ref()
                         .and_then(|open| open.items.get(row))
                         .map(|item| item.command);
                     if let Some(command) = command {
@@ -3220,7 +3239,11 @@ impl Browser {
             return Ok(false);
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-            if let Some((menu, _)) = areas.menu_buttons.iter().find(|(_, area)| area.contains(point)) {
+            if let Some((menu, _)) = areas
+                .menu_buttons
+                .iter()
+                .find(|(_, area)| area.contains(point))
+            {
                 self.toggle_menu(*menu);
                 return Ok(false);
             }
@@ -3343,25 +3366,6 @@ impl Browser {
                     _ => {}
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if areas.places.contains(point) => {
-                let row = usize::from(point.y - areas.places.y);
-                if let Some(Some(target)) = areas.place_targets.get(row) {
-                    if let view::PlaceTarget::Device(device) = target
-                        && device.removable
-                        && point.x >= areas.places.right().saturating_sub(3)
-                    {
-                        self.device_request(devices::Request::Release(device.key.clone()))?;
-                    } else {
-                        self.visit_place(target)?;
-                    }
-                }
-            }
-            MouseEventKind::ScrollUp if areas.places.contains(point) => {
-                self.sidebar_offset = self.sidebar_offset.saturating_sub(3);
-            }
-            MouseEventKind::ScrollDown if areas.places.contains(point) => {
-                self.sidebar_offset = (self.sidebar_offset + 3).min(areas.sidebar_scroll_limit);
-            }
             MouseEventKind::Down(MouseButton::Left)
                 if areas
                     .sort_headers
@@ -3386,7 +3390,14 @@ impl Browser {
             {
                 let index = files
                     .contains(point)
-                    .then(|| Self::item_at(&self.tabs[self.active], files, point))
+                    .then(|| {
+                        Self::item_at(
+                            &self.tabs[self.active],
+                            files,
+                            point,
+                            self.settings.icon_zoom,
+                        )
+                    })
                     .flatten();
                 self.open_context(index, Some(point));
             }
@@ -3394,7 +3405,12 @@ impl Browser {
                 if pane.is_some() && self.tabs[self.active].listing.is_none() =>
             {
                 self.manual_scroll = false;
-                if let Some(index) = Self::item_at(&self.tabs[self.active], files, point) {
+                if let Some(index) = Self::item_at(
+                    &self.tabs[self.active],
+                    files,
+                    point,
+                    self.settings.icon_zoom,
+                ) {
                     self.tabs[self.active].select(index, mouse.modifiers);
                     let double_click = previous_click.is_some_and(|(previous, time)| {
                         previous_tab == self.active
@@ -3456,10 +3472,10 @@ mod remote;
 mod remote_transfer;
 mod runtime;
 mod search;
+mod settings;
 mod shell;
 mod sixel;
 mod sort;
-mod settings;
 mod transfer;
 mod trash;
 use listing::Location;
@@ -3670,14 +3686,24 @@ mod tests {
         let mut browser = Browser::new(directory.path().to_path_buf()).unwrap();
         wait_for_listing(&mut browser);
         assert!(!browser.menu_command(menu::Command::NewFile).unwrap());
-        browser.input.as_mut().unwrap().buffer.set("existing".into());
+        browser
+            .input
+            .as_mut()
+            .unwrap()
+            .buffer
+            .set("existing".into());
         assert_eq!(
             browser.submit_input().unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read_to_string(existing).unwrap(), "keep");
 
-        browser.input.as_mut().unwrap().buffer.set("new file".into());
+        browser
+            .input
+            .as_mut()
+            .unwrap()
+            .buffer
+            .set("new file".into());
         browser.submit_input().unwrap();
         wait_for_listing(&mut browser);
         let tab = &browser.tabs[0];
@@ -3861,7 +3887,12 @@ mod tests {
             .unwrap();
         // Cursor should be placed right before ".txt" (index 5).
         assert_eq!(browser.input.as_ref().unwrap().buffer.cursor, 5);
-        browser.input.as_mut().unwrap().buffer.set("renamed.txt".into());
+        browser
+            .input
+            .as_mut()
+            .unwrap()
+            .buffer
+            .set("renamed.txt".into());
         browser.submit_input().unwrap();
         wait_for_listing(&mut browser);
         assert!(dir.path().join("renamed.txt").is_file());

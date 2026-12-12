@@ -57,11 +57,13 @@ pub(crate) enum Command {
     CopyToOtherPane,
     MoveToOtherPane,
     SetView(ViewMode),
+    IconZoomIn,
+    IconZoomOut,
+    IconZoomReset,
     SetDefaultView(ViewMode),
     ToggleDefaultIcons,
     ToggleDefaultInfo,
     ToggleMenuBar,
-    TogglePlaces,
     OpenBookmark(usize),
     GoToPlace(usize),
     ToggleIcons,
@@ -178,7 +180,6 @@ const EDIT_ITEMS: &[Item] = &[
 
 const VIEW_ITEMS: &[Item] = &[
     item("Hide menu bar", "Ctrl+Shift+M", Command::ToggleMenuBar),
-    item("Toggle Places sidebar", "Ctrl+B", Command::TogglePlaces),
     sep(),
     item("Icons", "Alt+1", Command::SetView(ViewMode::Icons)),
     item("Details", "Alt+2", Command::SetView(ViewMode::Details)),
@@ -195,6 +196,10 @@ const VIEW_ITEMS: &[Item] = &[
     ),
     item("List", "Alt+6", Command::SetView(ViewMode::List)),
     item("Gallery", "Alt+7", Command::SetView(ViewMode::Gallery)),
+    sep(),
+    item("Zoom icons in", "Ctrl++", Command::IconZoomIn),
+    item("Zoom icons out", "Ctrl+-", Command::IconZoomOut),
+    item("Reset icon zoom", "Ctrl+0", Command::IconZoomReset),
     sep(),
     item(
         "Default view: Icons",
@@ -221,7 +226,11 @@ const VIEW_ITEMS: &[Item] = &[
         "",
         Command::SetDefaultView(ViewMode::Columns),
     ),
-    item("Default view: List", "", Command::SetDefaultView(ViewMode::List)),
+    item(
+        "Default view: List",
+        "",
+        Command::SetDefaultView(ViewMode::List),
+    ),
     item(
         "Default view: Gallery",
         "",
@@ -277,7 +286,11 @@ const PLUGINS_ITEMS: &[Item] = &[
 const PLUGIN_MANAGER_ITEMS: &[Item] = &[];
 
 const SHORTCUTS_ITEMS: &[Item] = &[
-    item("Views (Icons/Det/Cmp/Plain/Col/List/Gallery)", "Alt+1..7", Command::Text),
+    item(
+        "Views (Icons/Det/Cmp/Plain/Col/List/Gallery)",
+        "Alt+1..7",
+        Command::Text,
+    ),
     item("Toggle icons on/off", "Alt+I", Command::Text),
     item("Quick filter folder", "/", Command::Text),
     item("Cycle sort / Reverse", "Alt+S / Alt+R", Command::Text),
@@ -285,8 +298,11 @@ const SHORTCUTS_ITEMS: &[Item] = &[
     item("Undo last action", "Ctrl+Z", Command::Text),
     item("Rename / Bulk rename", "F2", Command::Text),
     item("Quick Info preview", "Space / F9", Command::Text),
-    item("Panels / Shell / Copy / Move", "F3 / F4 / F5 / F6", Command::Text),
-    item("Places sidebar", "Ctrl+B", Command::Text),
+    item(
+        "Panels / Shell / Copy / Move",
+        "F3 / F4 / F5 / F6",
+        Command::Text,
+    ),
     item("Switch tabs", "Ctrl+PgUp/Dn", Command::Text),
     item("Connect to Server", "Ctrl+K", Command::Text),
     item("Open menu / Context", "F10 / Shift+F10", Command::Text),
@@ -429,9 +445,7 @@ impl Open {
                                 Menu::Context(Context::LocalItem | Context::LocalFolder) => {
                                     !plugin.remote_only
                                 }
-                                Menu::Context(Context::TrashedItem | Context::TrashFolder) => {
-                                    false
-                                }
+                                Menu::Context(Context::TrashedItem | Context::TrashFolder) => false,
                                 _ => false,
                             }))
             })
@@ -472,9 +486,10 @@ impl Open {
         match menu {
             Menu::Bookmarks if !bookmarks.is_empty() => {
                 open.items.push(sep());
-                open.items.extend(bookmarks.iter().enumerate().map(|(index, bookmark)| {
-                    item_owned(&bookmark.title, Command::OpenBookmark(index))
-                }));
+                open.items
+                    .extend(bookmarks.iter().enumerate().map(|(index, bookmark)| {
+                        item_owned(&bookmark.title, Command::OpenBookmark(index))
+                    }));
             }
             Menu::Places => {
                 open.items.extend(
@@ -497,7 +512,11 @@ impl Open {
             .map(|(index, plugin)| Item {
                 label: Cow::Owned(format!(
                     "{}  {}",
-                    if plugin.enabled { "Enabled" } else { "Disabled" },
+                    if plugin.enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    },
                     plugin.name
                 )),
                 shortcut: Cow::Borrowed(""),

@@ -9,6 +9,11 @@ for command in gio python3 zenity; do
 done
 
 plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# TF separates plugin options from selected paths with `--`. This plugin has
+# no options of its own, so remove it before prompting and forwarding paths.
+if [ "${1-}" = "--" ]; then
+    shift
+fi
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/tuitools"
 recent_file="$state_dir/tf-upload-locations"
 mkdir -p "$state_dir"

@@ -37,6 +37,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Alt+5 or View → Columns (Miller) | Show 3-pane Miller columns (parent, current, live preview) |
 | Alt+6 or View → List | Show a single-column file list without metadata columns |
 | Alt+7 or View → Gallery | Show larger, roomier icon tiles |
+| Ctrl++ / Ctrl+- / Ctrl+0 in Icons view | Zoom icon tiles in, out, or reset to 100% |
 | Alt+I or View → Show icons | Toggle Nerd Font icons on/off globally across views, sidebar, toolbar, and status bar |
 | Alt+S / Alt+R or click column headers | Cycle sort field (Name, Size, Modified, Type) or reverse sort order |
 | `/` or View → Filter current folder | Live-filter the current folder incrementally (`Esc` clears) |
@@ -72,7 +73,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Ctrl+click or Ctrl+Space | Toggle an item in the selection |
 | Ctrl+A / Ctrl+Shift+I | Select all / Invert selection |
 | Ctrl+S or Edit → Select by Pattern | Select visible items by a case-sensitive filename pattern such as `*.pdf` or `photo?.jpg` |
-| Alt+Up or Backspace | Open the parent folder |
+| Click ↑ Up or press Alt+Up / Backspace | Open the parent folder |
 | Alt+Left, Alt+Right | Go back or forward |
 | Click a panel path or press Ctrl+L | Edit the active pane’s location (`Tab` completes paths, `~` expands home, full cursor movement) |
 | Ctrl+U while editing the location | Clear the path |
@@ -93,8 +94,7 @@ Pass a local directory or GVfs URI, or omit it to start in the current directory
 | Esc while a folder is loading | Cancel the load |
 | Q or Esc | Quit |
 
-The View menu contains display and panel controls. The browser opens with two file panes in Details view by default, with Nerd Font icons retained in the name column. Use View → Default view to change and save the startup view in `~/.config/tuitools/tf_files.json`. F3 maximizes the active panel and restores both panels; Tab switches panels, including while one is hidden. The top menus show shortcuts for their actions. Details view shows size, UTC modification date, and Unix permissions when there is room. Toggle Info for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for file and sidebar glyphs. Icon and Gallery views render Nerd Font glyphs at pixel resolution in Ghostty and Kitty using the Kitty graphics protocol, and in Foot using Sixel when terminal dimensions are available. Other terminals use character-cell tiles drawn from the same font. On Linux, Fontconfig locates the font.
-Places, bookmarks, devices, and network links are available from the optional sidebar (`Ctrl+B` or View → Toggle Places sidebar); its visibility is saved in the settings file.
+The View menu contains display and panel controls. The browser opens with two file panes in Details view by default, with Nerd Font icons retained in the name column. Choosing a view saves it as the startup view in `~/.config/tuitools/tf_files.json`; View → Default view can also set it. Icon tile zoom is saved in that settings file. F3 maximizes the active panel and restores both panels; Tab switches panels, including while one is hidden. The top menus show shortcuts for their actions. Details view shows size, UTC modification date, and Unix permissions when there is room. Toggle Info for file metadata and a short UTF-8 text preview. Configure a Nerd Font in your terminal for file and toolbar glyphs. Icon and Gallery views render Nerd Font glyphs at pixel resolution in Ghostty and Kitty using the Kitty graphics protocol, and in Foot using Sixel when terminal dimensions are available. Other terminals use character-cell tiles drawn from the same font. On Linux, Fontconfig locates the font. Places, bookmarks, devices, and network links remain available from the top menus.
 
 The embedded shell starts in the current folder and stays running when hidden. Each tab has its own session and shell directory. Local transfers use GNU coreutils and skip destination name conflicts. Trash, Devices, and network browsing use GVfs on the desktop D-Bus session. Removable-drive discovery on Arch typically uses the UDisks2 volume monitor. Files imports GTK bookmarks on first use and saves changes in its own XDG configuration directory. Install the GVfs backend for the protocol you use. When a share needs mounting, Files asks GVfs to connect and displays username, domain, password, or server-choice prompts in the app. Passwords are masked and Files asks GVfs not to save them. Copy supports files and folders on accessible shares. Cut uses the backend’s move support. Some backends cannot move folders across filesystems. The file clipboard is shared by tabs and panes in the same process. See the [Thunar parity checklist](PARITY.md) for remaining work and desktop acceptance tests.
 

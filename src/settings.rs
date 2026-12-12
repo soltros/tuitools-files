@@ -7,8 +7,8 @@ pub(crate) struct Settings {
     pub default_view: ViewMode,
     pub show_icons: bool,
     pub show_info: bool,
-    pub show_places: bool,
     pub show_menu_bar: bool,
+    pub icon_zoom: u8,
     pub disabled_plugins: Vec<String>,
 }
 
@@ -18,8 +18,8 @@ impl Default for Settings {
             default_view: ViewMode::Details,
             show_icons: true,
             show_info: false,
-            show_places: false,
             show_menu_bar: true,
+            icon_zoom: 100,
             disabled_plugins: Vec::new(),
         }
     }
@@ -51,11 +51,11 @@ impl Settings {
         if let Some(value) = bool_value(&text, "show_info") {
             settings.show_info = value;
         }
-        if let Some(value) = bool_value(&text, "show_places") {
-            settings.show_places = value;
-        }
         if let Some(value) = bool_value(&text, "show_menu_bar") {
             settings.show_menu_bar = value;
+        }
+        if let Some(value) = number_value(&text, "icon_zoom") {
+            settings.icon_zoom = value.clamp(50, 200) as u8;
         }
         settings.disabled_plugins = string_array_value(&text, "disabled_plugins");
         settings
@@ -73,17 +73,28 @@ impl Settings {
             .collect::<Vec<_>>()
             .join(", ");
         let contents = format!(
-            "{{\n  \"default_view\": \"{}\",\n  \"show_icons\": {},\n  \"show_info\": {},\n  \"show_places\": {},\n  \"show_menu_bar\": {},\n  \"disabled_plugins\": [{}]\n}}\n",
+            "{{\n  \"default_view\": \"{}\",\n  \"show_icons\": {},\n  \"show_info\": {},\n  \"show_menu_bar\": {},\n  \"icon_zoom\": {},\n  \"disabled_plugins\": [{}]\n}}\n",
             self.default_view.label(),
             self.show_icons,
             self.show_info,
-            self.show_places,
             self.show_menu_bar,
+            self.icon_zoom,
             disabled_plugins
         );
         fs::write(&temporary, contents)?;
         fs::rename(temporary, path)
     }
+}
+
+fn number_value(text: &str, key: &str) -> Option<u64> {
+    let rest = text.split_once(&format!("\"{key}\""))?.1;
+    rest.split_once(':')?
+        .1
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn path() -> io::Result<PathBuf> {
@@ -112,7 +123,7 @@ fn bool_value(text: &str, key: &str) -> Option<bool> {
 }
 
 fn string_array_value(text: &str, key: &str) -> Vec<String> {
-    let Some(rest) = text.split_once(&format!("\"{key}\"" )).map(|(_, rest)| rest) else {
+    let Some(rest) = text.split_once(&format!("\"{key}\"")).map(|(_, rest)| rest) else {
         return Vec::new();
     };
     let Some((_, value)) = rest.split_once('[') else {

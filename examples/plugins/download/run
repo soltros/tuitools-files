@@ -11,4 +11,9 @@ command -v python3 >/dev/null 2>&1 || {
 }
 
 plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# TF separates plugin options from selected paths with `--`. This plugin has
+# no options of its own, so remove the separator before forwarding the paths.
+if [ "${1-}" = "--" ]; then
+    shift
+fi
 exec python3 "$plugin_dir/remote_copy.py" download "$@"
