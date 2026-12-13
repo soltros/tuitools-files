@@ -215,6 +215,40 @@ fn ask(ui: &Sender<Prompt>, cancel: &Cancellable, message: &str, form: Form) -> 
     }
 }
 
+// GVfs can release its last mount reference on the device monitor thread.
+// A thread-local closure would abort during signal cleanup there.
+fn question_handler(
+    question_ui: Sender<Prompt>,
+    question_cancel: Cancellable,
+) -> glib::RustClosure {
+    glib::RustClosure::new(move |args| {
+        let operation = args[0].get::<MountOperation>().expect("mount operation");
+        let message = args[1].get::<String>().expect("mount question");
+        let choices = args[2]
+            .get::<glib::StrV>()
+            .expect("mount choices")
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        match ask(
+            &question_ui,
+            &question_cancel,
+            &message,
+            Form::Question {
+                choices,
+                selected: None,
+            },
+        ) {
+            Response::Choice(index) => {
+                operation.set_choice(index as i32);
+                operation.reply(MountOperationResult::Handled);
+            }
+            _ => operation.reply(MountOperationResult::Aborted),
+        }
+        None
+    })
+}
+
 pub(crate) fn connect(uri: &str, cancel: &Cancellable, ui: &Sender<Prompt>) -> io::Result<()> {
     let context = glib::MainContext::new();
     context
@@ -269,34 +303,11 @@ pub(crate) fn connect(uri: &str, cancel: &Cancellable, ui: &Sender<Prompt>) -> i
                     _ => operation.reply(MountOperationResult::Aborted),
                 }
             });
-            let question_ui = ui.clone();
-            let question_cancel = cancel.clone();
-            operation.connect_local("ask-question", false, move |args| {
-                let operation = args[0].get::<MountOperation>().expect("mount operation");
-                let message = args[1].get::<String>().expect("mount question");
-                let choices = args[2]
-                    .get::<glib::StrV>()
-                    .expect("mount choices")
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>();
-                match ask(
-                    &question_ui,
-                    &question_cancel,
-                    &message,
-                    Form::Question {
-                        choices,
-                        selected: None,
-                    },
-                ) {
-                    Response::Choice(index) => {
-                        operation.set_choice(index as i32);
-                        operation.reply(MountOperationResult::Handled);
-                    }
-                    _ => operation.reply(MountOperationResult::Aborted),
-                }
-                None
-            });
+            operation.connect_closure(
+                "ask-question",
+                false,
+                question_handler(ui.clone(), cancel.clone()),
+            );
             let result = Rc::new(RefCell::new(None));
             let done = Rc::clone(&result);
             let quit = loop_.clone();
@@ -347,6 +358,20 @@ mod tests {
             panic!("expected credentials")
         };
         assert_eq!(fields[0].1, "test-password");
+    }
+
+    #[test]
+    fn mount_question_can_be_finalized_on_another_thread() {
+        let (ui, prompts) = mpsc::channel();
+        let handler = question_handler(ui, Cancellable::new());
+        let operation = MountOperation::new();
+        operation.connect_closure("ask-question", false, handler.clone());
+        drop(operation);
+        std::thread::spawn(move || drop(handler)).join().unwrap();
+        assert!(matches!(
+            prompts.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
